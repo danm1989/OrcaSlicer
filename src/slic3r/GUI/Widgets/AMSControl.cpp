@@ -134,6 +134,18 @@ AMSControl::AMSControl(wxWindow *parent, wxWindowID id, const wxPoint &pos, cons
     m_panel_down_road->SetBackgroundColour(AMS_CONTROL_DEF_BLOCK_BK_COLOUR);
 
     m_down_road = new AMSRoadDownPart(m_panel_down_road, wxID_ANY, wxDefaultPosition, AMS_DOWN_ROAD_SIZE);
+    // Orca: let the feed lines find the hub line of the AMS shown on each side, so they meet it exactly.
+    m_down_road->SetFeedLineLocator([this](AMSPanelPos pos) -> std::optional<int> {
+        const std::string &ams_id = pos == AMSPanelPos::LEFT_PANEL ? m_current_show_ams_left : m_current_show_ams_right;
+        auto it = m_ams_item_list.find(ams_id);
+        if (it == m_ams_item_list.end() || it->second == nullptr)
+            return std::nullopt;
+        wxWindow *road = it->second->get_road_up_part();
+        if (road == nullptr || !road->IsShownOnScreen() || !m_down_road->IsShownOnScreen())
+            return std::nullopt;
+        const wxPoint hub = road->ClientToScreen(wxPoint(road->GetSize().x / 2, 0));
+        return m_down_road->ScreenToClient(hub).x;
+    });
     m_sizer_down_road->Add(m_panel_down_road, 0, wxTOP, 0);
 
     // ams mode
@@ -189,7 +201,10 @@ AMSControl::AMSControl(wxWindow *parent, wxWindowID id, const wxPoint &pos, cons
     // on any printer without a Filament Track Switch. Shown from UpdateAms only when installed.
     m_switcher = new SwitcherImage(m_amswin, wxID_ANY, "fila_switch", wxSize(FromDIP(29), FromDIP(16)), wxDefaultPosition);
     m_switcher->Hide();
-    m_sizer_option_mid->Add(m_switcher, 0, wxALIGN_CENTER | wxLEFT, FromDIP(6));
+    // Orca: Filament Track Switch glyph sits in its own centred row directly above the extruder,
+    // between the AMS feed lines and the option row (matches BambuStudio's layout).
+    m_sizer_switcher_option = new wxBoxSizer(wxHORIZONTAL);
+    m_sizer_switcher_option->Add(m_switcher, 0, wxALIGN_CENTER, 0);
 
 
     /*option right*/
@@ -247,6 +262,7 @@ AMSControl::AMSControl(wxWindow *parent, wxWindowID id, const wxPoint &pos, cons
     m_sizer_body->Add(0, 0, 1, wxEXPAND | wxTOP, FromDIP(10));
     m_sizer_body->Add(m_sizer_ams_body, 0, wxALIGN_CENTER, 0);
     m_sizer_body->Add(m_sizer_down_road, 0, wxALIGN_CENTER, 0);
+    m_sizer_body->Add(m_sizer_switcher_option, 0, wxALIGN_CENTER, 0);
     m_sizer_body->Add(m_sizer_ams_option, 0, wxEXPAND, 0);
 
     m_amswin->SetSizer(m_sizer_body);

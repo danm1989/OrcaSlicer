@@ -26,6 +26,7 @@
 #include <wx/hyperlink.h>
 #include <wx/animate.h>
 #include <wx/dynarray.h>
+#include <functional>
 #include <optional>
 #include <wx/string.h>
 #include <wx/timer.h>
@@ -687,6 +688,11 @@ public:
     void SetPassRoadColour(bool left, wxColour col);
     void SetShowMode(AMSRoadShowMode left_mode, AMSRoadShowMode right_mode);
     void UpdatePassRoad(AMSPanelPos pos, int len, AMSPassRoadSTEP step);
+    // Orca: x, in this part's client coordinates, of the hub line of the AMS shown on a side. The feed
+    // lines of a 4-slot AMS are drawn there so they meet the hub line exactly; without a value they fall
+    // back to the fixed offsets from the nozzle anchors.
+    using FeedLineLocator = std::function<std::optional<int>(AMSPanelPos)>;
+    void SetFeedLineLocator(FeedLineLocator locator) { m_feed_line_locator = std::move(locator); }
 
     void paintEvent(wxPaintEvent& evt);
     void render(wxDC& dc);
@@ -706,6 +712,7 @@ private:
     AMSPassRoadSTEP m_pass_road_right_step = {AMSPassRoadSTEP::AMS_ROAD_STEP_NONE};
 
     std::map<int, wxColour> m_road_color;
+    FeedLineLocator         m_feed_line_locator;
 };
 
 /*************************************************
@@ -848,6 +855,8 @@ public:
 
     AMSPanelPos get_panel_pos() const { return m_panel_pos; };
     int         get_nozzle_id() const { return m_info.nozzle_id; };
+    // Orca: the strip under the AMS that draws the line from its hub down to the feed lines.
+    wxWindow   *get_road_up_part() const { return m_panel_road; };
     // Orca: inlet-aware panel routing (delegates to AMSinfo::routes_to_main_extruder)
     bool        routes_to_main_extruder() const { return m_info.routes_to_main_extruder(); };
 

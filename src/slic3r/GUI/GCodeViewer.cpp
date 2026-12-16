@@ -18,6 +18,7 @@
 #include "GUI_Colors.hpp"
 #include "Shortcuts.hpp"
 #include "Plater.hpp"
+#include "DeviceCore/DevUtilBackend.h"
 #include "Camera.hpp"
 #include "I18N.hpp"
 #include "format.hpp"
@@ -4604,7 +4605,7 @@ void GCodeViewer::render_all_plates_stats(const std::vector<const GCodeProcessor
     return;
 }
 
-void GCodeViewer::render_legend_color_arr_recommen(float window_padding)
+void GCodeViewer::render_legend_color_arr_recommen(float window_padding, bool is_show_left_right_result)
 {
     ImGuiWrapper &imgui = *wxGetApp().imgui();
 
@@ -4721,6 +4722,13 @@ void GCodeViewer::render_legend_color_arr_recommen(float window_padding)
         }
     }
 
+    // With a ready Filament Track Switch and a slice that supports dynamic nozzle mapping, the printer
+    // routes any AMS to either nozzle, so the fixed per-nozzle placement boxes and the "place filaments"
+    // tip do not apply (matches BambuStudio's BaseRenderer). Each filament's nozzle is shown in the
+    // filament table's "Nozzles" column instead.
+    if (is_show_left_right_result)
+        ams_item_height = 0;
+
     int tips_count = 8;
     if (any_more_to_best) {
         tips_count = 8;
@@ -4754,45 +4762,47 @@ void GCodeViewer::render_legend_color_arr_recommen(float window_padding)
         ImGui::PopStyleColor();
         ImGui::Dummy({window_padding, window_padding});
 
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(1, 1, 1, 0.05f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(window_padding * 2, window_padding));
+        if (!is_show_left_right_result) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(1, 1, 1, 0.05f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(window_padding * 2, window_padding));
 
-        ImDrawList *child_begin_draw_list = ImGui::GetWindowDrawList();
-        ImVec2      cursor_pos            = ImGui::GetCursorScreenPos();
-        child_begin_draw_list->AddRectFilled(cursor_pos, ImVec2(cursor_pos.x + half_width, cursor_pos.y + line_height), IM_COL32(255, 255, 255, 10));
-        ImGui::BeginChild("#LeftAMS", ImVec2(half_width, ams_item_height), false, ImGuiWindowFlags_AlwaysUseWindowPadding);
-        {
-            imgui.text(_u8L("Left nozzle"));
-            ImGui::Dummy({window_padding, window_padding});
-            int index = 1;
-            for (const auto &extruder_filament : m_left_extruder_filament) {
-                imgui.filament_group(get_filament_display_type(extruder_filament), extruder_filament.hex_color.c_str(), extruder_filament.filament_id, filament_group_item_align_width);
-                if (index % 4 != 0) { ImGui::SameLine(0, spacing); }
-                index++;
+            ImDrawList *child_begin_draw_list = ImGui::GetWindowDrawList();
+            ImVec2      cursor_pos            = ImGui::GetCursorScreenPos();
+            child_begin_draw_list->AddRectFilled(cursor_pos, ImVec2(cursor_pos.x + half_width, cursor_pos.y + line_height), IM_COL32(255, 255, 255, 10));
+            ImGui::BeginChild("#LeftAMS", ImVec2(half_width, ams_item_height), false, ImGuiWindowFlags_AlwaysUseWindowPadding);
+            {
+                imgui.text(_u8L("Left nozzle"));
+                ImGui::Dummy({window_padding, window_padding});
+                int index = 1;
+                for (const auto &extruder_filament : m_left_extruder_filament) {
+                    imgui.filament_group(get_filament_display_type(extruder_filament), extruder_filament.hex_color.c_str(), extruder_filament.filament_id, filament_group_item_align_width);
+                    if (index % 4 != 0) { ImGui::SameLine(0, spacing); }
+                    index++;
+                }
+                ImGui::EndChild();
             }
-            ImGui::EndChild();
-        }
-        ImGui::SameLine();
-        cursor_pos = ImGui::GetCursorScreenPos();
-        child_begin_draw_list->AddRectFilled(cursor_pos, ImVec2(cursor_pos.x + half_width, cursor_pos.y + line_height), IM_COL32(255, 255, 255, 10));
-        ImGui::BeginChild("#RightAMS", ImVec2(half_width, ams_item_height), false, ImGuiWindowFlags_AlwaysUseWindowPadding);
-        {
-            imgui.text(_u8L("Right nozzle"));
-            ImGui::Dummy({window_padding, window_padding});
-            int index = 1;
-            for (const auto &extruder_filament : m_right_extruder_filament) {
-                imgui.filament_group(get_filament_display_type(extruder_filament), extruder_filament.hex_color.c_str(), extruder_filament.filament_id, filament_group_item_align_width);
-                if (index % 4 != 0) { ImGui::SameLine(0, spacing); }
-                index++;
+            ImGui::SameLine();
+            cursor_pos = ImGui::GetCursorScreenPos();
+            child_begin_draw_list->AddRectFilled(cursor_pos, ImVec2(cursor_pos.x + half_width, cursor_pos.y + line_height), IM_COL32(255, 255, 255, 10));
+            ImGui::BeginChild("#RightAMS", ImVec2(half_width, ams_item_height), false, ImGuiWindowFlags_AlwaysUseWindowPadding);
+            {
+                imgui.text(_u8L("Right nozzle"));
+                ImGui::Dummy({window_padding, window_padding});
+                int index = 1;
+                for (const auto &extruder_filament : m_right_extruder_filament) {
+                    imgui.filament_group(get_filament_display_type(extruder_filament), extruder_filament.hex_color.c_str(), extruder_filament.filament_id, filament_group_item_align_width);
+                    if (index % 4 != 0) { ImGui::SameLine(0, spacing); }
+                    index++;
+                }
+                ImGui::EndChild();
             }
-            ImGui::EndChild();
-        }
-        ImGui::PopStyleColor(1);
-        ImGui::PopStyleVar(1);
+            ImGui::PopStyleColor(1);
+            ImGui::PopStyleVar(1);
 
-        ImGui::Dummy({window_padding, window_padding});
-        imgui.text_wrapped(from_u8(_u8L("Please place filaments on the printer based on grouping result.")), ImGui::GetContentRegionAvail().x);
-        ImGui::Dummy({window_padding, window_padding});
+            ImGui::Dummy({window_padding, window_padding});
+            imgui.text_wrapped(from_u8(_u8L("Please place filaments on the printer based on grouping result.")), ImGui::GetContentRegionAvail().x);
+            ImGui::Dummy({window_padding, window_padding});
+        }
 
         {
             ImDrawList* draw_list = ImGui::GetWindowDrawList();
@@ -4877,6 +4887,25 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
 {
     if (!is_legend_shown())
         return;
+
+    // Filament Track Switch: show per-filament nozzles instead of fixed AMS placement (ported from BambuStudio).
+    const auto group_result                = DevUtilBackend::GetNozzleGroupResult(wxGetApp().plater());
+    const bool is_show_left_right_result   = group_result && group_result->is_support_dynamic_nozzle_map() &&
+                                             wxGetApp().sidebar().is_fila_switch_ready();
+    auto get_nozzle_label = [&group_result](int filament_id) -> std::string {
+        if (!group_result)
+            return "";
+        std::string result;
+        for (const auto &nozzle : group_result->get_nozzles_for_filament(filament_id)) {
+            const char *label = nozzle.extruder_id == 0 ? "L" : nozzle.extruder_id == 1 ? "R" : nullptr;
+            if (!label || result.find(label) != std::string::npos)
+                continue;
+            if (!result.empty())
+                result += ",";
+            result += label;
+        }
+        return result;
+    };
 
     const Size cnv_size = wxGetApp().plater()->get_current_canvas3D()->get_canvas_size();
 
@@ -5528,6 +5557,8 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         if ((displayed_columns & ~ColumnData::Model) > 0) {
             title_columns.push_back({ _u8L("Total"), total_filaments });
         }
+        if (is_show_left_right_result)
+            title_columns.push_back({ _u8L("Nozzles"), {""} });
         title_columns.push_back({ _u8L("Display"), {""}}); // ORCA Add spacing for eye icon. used as color_print_offsets[_u8L("Display")]
         auto offsets_ = calculate_offsets(title_columns, icon_size);
         std::vector<std::pair<std::string, float>> title_offsets;
@@ -5914,6 +5945,8 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                     ::sprintf(buf, imperial_units ? "%.2f in\n%s" : "%.2f m\n%s", column_sum_m, weight_text.c_str());
                     columns_offsets.push_back({ buf, color_print_offsets[_u8L("Total")] });
                 }
+                if (is_show_left_right_result)
+                    columns_offsets.push_back({ get_nozzle_label(static_cast<int>(extruder_idx)), color_print_offsets[_u8L("Nozzles")] });
 
                 float checkbox_pos = std::max(predictable_icon_pos, color_print_offsets[_u8L("Display")]); // ORCA prefer predictable_icon_pos when header not reacing end
                 append_item(EItemType::Rect, shown_filament_color(libvgcode::convert(tool_colors[extruder_idx])), columns_offsets, false, checkbox_pos/*ORCA*/, true, []() {});
@@ -6485,7 +6518,7 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
     }
     ImGui::Dummy({ window_padding, window_padding });
     if (m_nozzle_nums > 1 && (m_viewer.get_view_type() == libvgcode::EViewType::Summary || m_viewer.get_view_type() == libvgcode::EViewType::ColorPrint)) // ORCA show only on summary and filament tab
-        render_legend_color_arr_recommen(window_padding);
+        render_legend_color_arr_recommen(window_padding, is_show_left_right_result);
 
 
     legend_height = ImGui::GetCurrentWindow()->Size.y;
