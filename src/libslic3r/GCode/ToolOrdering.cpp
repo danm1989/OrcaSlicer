@@ -1952,7 +1952,13 @@ MultiNozzleUtils::LayeredNozzleGroupResult ToolOrdering::get_recommended_filamen
                 // select_best_group_for_ams keeps the first candidate on a tie and when the printer
                 // reports no filaments, so the preferred grouping loses only to one that matches the
                 // loaded filaments strictly better.
-                if (context.group_info.mode == FGMode::FlushMode) {
+                // Not on multi-nozzle machines (H2C hotend rack): apply_master_extruder_preference re-nozzles
+                // round-robin on the assumption that the nozzle within an extruder is interchangeable, which
+                // only holds with one nozzle per extruder. On a hotend rack it moves rack-assigned filaments
+                // onto the master extruder's single nozzle, so with dynamic mapping (Filament Track Switch)
+                // every filament gains that nozzle and it is reused for every colour. BambuStudio has no
+                // such step.
+                if (context.group_info.mode == FGMode::FlushMode && !has_multiple_nozzle) {
                     std::vector<int> preferred = apply_master_extruder_preference(context, used_filaments, ret);
                     std::vector<FilamentGroupUtils::FilamentInfo> used_filament_info;
                     for (auto f : used_filaments)

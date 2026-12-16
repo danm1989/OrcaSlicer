@@ -94,6 +94,7 @@ protected:
     wxBoxSizer *m_sizer_ams_option{nullptr};
     wxBoxSizer* m_sizer_option_left{nullptr};
     wxBoxSizer* m_sizer_option_mid{nullptr};
+    wxBoxSizer* m_sizer_switcher_option{nullptr}; // Orca: row holding the Filament Track Switch glyph
     wxBoxSizer* m_sizer_option_right{nullptr};
 
 

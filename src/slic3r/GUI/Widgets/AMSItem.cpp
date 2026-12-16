@@ -2397,6 +2397,18 @@ void AMSRoadDownPart::doRender(wxDC& dc)
     wxSize size = GetSize();
     wxPoint left_nozzle_pos = wxPoint(std::ceil((float)size.x / 2 - FromDIP(8)), FromDIP(258));
     wxPoint right_nozzle_pos = wxPoint(std::ceil((float)size.x / 2 + FromDIP(6)), FromDIP(258));
+
+    // Orca: a 4-slot AMS's feed line runs on from the hub line drawn by the AMS panel above. Place it at that
+    // line's real x when the panel can tell us, so the two meet without the one-pixel step that rounding the
+    // nozzle anchor and the offset separately leaves at fractional display scaling.
+    auto feed_x = [this](AMSPanelPos pos, int fallback) {
+        if (m_feed_line_locator)
+            if (std::optional<int> x = m_feed_line_locator(pos))
+                return *x;
+        return fallback;
+    };
+    const int left_feed_x  = feed_x(AMSPanelPos::LEFT_PANEL, left_nozzle_pos.x - FromDIP(129));
+    const int right_feed_x = feed_x(AMSPanelPos::RIGHT_PANEL, right_nozzle_pos.x + FromDIP(131));
     /*if (m_road_color.Alpha() == 0) { dc.SetPen(wxPen(*wxWHITE, m_passroad_width, wxPENSTYLE_SOLID)); }
     else { dc.SetPen(wxPen(m_road_color, m_passroad_width, wxPENSTYLE_SOLID)); }*/
     dc.SetPen(wxPen(AMS_CONTROL_GRAY500, 2, wxPENSTYLE_SOLID));
@@ -2413,8 +2425,8 @@ void AMSRoadDownPart::doRender(wxDC& dc)
         switch (m_left_rode_mode)
         {
         case AMSRoadShowMode::AMS_ROAD_MODE_FOUR:
-            dc.DrawLine(left_nozzle_pos.x - FromDIP((129)), (size.y / 2), left_nozzle_pos.x, (size.y / 2));
-            dc.DrawLine(left_nozzle_pos.x - FromDIP((129)), 0, left_nozzle_pos.x - FromDIP((129)), (size.y / 2));
+            dc.DrawLine(left_feed_x, (size.y / 2), left_nozzle_pos.x, (size.y / 2));
+            dc.DrawLine(left_feed_x, 0, left_feed_x, (size.y / 2));
             break;
         case AMSRoadShowMode::AMS_ROAD_MODE_DOUBLE:
             dc.DrawLine(left_nozzle_pos.x - FromDIP(218), (size.y / 2), left_nozzle_pos.x, (size.y / 2));
@@ -2439,8 +2451,8 @@ void AMSRoadDownPart::doRender(wxDC& dc)
         switch (m_right_rode_mode)
         {
         case AMSRoadShowMode::AMS_ROAD_MODE_FOUR:
-            dc.DrawLine(right_nozzle_pos.x, (size.y / 2), right_nozzle_pos.x + FromDIP(131), (size.y / 2));
-            dc.DrawLine(right_nozzle_pos.x + FromDIP(131), 0, right_nozzle_pos.x + FromDIP(131), (size.y / 2));
+            dc.DrawLine(right_nozzle_pos.x, (size.y / 2), right_feed_x, (size.y / 2));
+            dc.DrawLine(right_feed_x, 0, right_feed_x, (size.y / 2));
             break;
         case AMSRoadShowMode::AMS_ROAD_MODE_DOUBLE:
             dc.DrawLine(right_nozzle_pos.x, (size.y / 2), right_nozzle_pos.x + FromDIP(218), (size.y / 2));
@@ -2499,24 +2511,33 @@ void AMSRoadDownPart::doRender(wxDC& dc)
                  dc.SetPen(wxPen(*wxYELLOW));
                  dc.DrawLine(xpos, size.y / 2, xpos, size.y);*/
                 int x   = left_nozzle_pos.x;
-                int len = m_right_road_length;
+                // Orca: scale first, then subtract the real pixel gap between the nozzle anchors (as BambuStudio
+                // does). Subtracting a fixed 14 before FromDIP() rounds differently from the grey feed lines, so
+                // the loaded path sat a pixel or two off the AMS line at fractional display scaling.
+                int len = FromDIP(m_right_road_length);
                 if (m_nozzle_num == 2) {
                     x   = right_nozzle_pos.x;
-                    len = len - 14;
+                    len = len - (right_nozzle_pos.x - left_nozzle_pos.x);
                 }
-                dc.DrawLine(((x)), (size.y / 2), x + FromDIP(len), (size.y / 2));
-                dc.DrawLine(x + FromDIP(len), (0), x + FromDIP(len), (size.y / 2));
+                dc.DrawLine(((x)), (size.y / 2), x + len, (size.y / 2));
+                dc.DrawLine(x + len, (0), x + len, (size.y / 2));
                 dc.DrawLine((x), (size.y / 2), (x), (size.y));
             }
             else{
                 int x = left_nozzle_pos.x;
-                int len = m_right_road_length;
+                // Orca: scale first, then subtract the real pixel gap between the nozzle anchors (as BambuStudio
+                // does). Subtracting a fixed 14 before FromDIP() rounds differently from the grey feed lines, so
+                // the loaded path sat a pixel or two off the AMS line at fractional display scaling.
+                int len = FromDIP(m_right_road_length);
                 if (m_nozzle_num == 2) {
                     x = right_nozzle_pos.x;
-                    len = len - 14;
+                    len = len - (right_nozzle_pos.x - left_nozzle_pos.x);
                 }
-                dc.DrawLine(((x)), (size.y / 2), x + FromDIP(len), (size.y / 2));
-                dc.DrawLine(x + FromDIP(len), (0), x + FromDIP(len), (size.y / 2));
+                // A 4-slot AMS: end on the grey feed line, wherever it was placed above.
+                if (m_right_rode_mode == AMSRoadShowMode::AMS_ROAD_MODE_FOUR)
+                    len = right_feed_x - x;
+                dc.DrawLine(((x)), (size.y / 2), x + len, (size.y / 2));
+                dc.DrawLine(x + len, (0), x + len, (size.y / 2));
                 dc.DrawLine((x), (size.y / 2), (x), (size.y));
             }
         }
@@ -2529,9 +2550,12 @@ void AMSRoadDownPart::doRender(wxDC& dc)
                 dc.DrawLine(left_nozzle_pos.x, 0, left_nozzle_pos.x, size.y);
             }
             else{
-                dc.DrawLine((left_nozzle_pos.x - FromDIP(m_left_road_length)), (size.y / 2), (left_nozzle_pos.x), (size.y / 2));
+                // A 4-slot AMS: start on the grey feed line, wherever it was placed above.
+                const int start_x = m_left_rode_mode == AMSRoadShowMode::AMS_ROAD_MODE_FOUR ? left_feed_x
+                                                                                            : left_nozzle_pos.x - FromDIP(m_left_road_length);
+                dc.DrawLine(start_x, (size.y / 2), (left_nozzle_pos.x), (size.y / 2));
                 dc.DrawLine((left_nozzle_pos.x), (size.y / 2), (left_nozzle_pos.x), (size.y));
-                dc.DrawLine(left_nozzle_pos.x - FromDIP(m_left_road_length), (0), left_nozzle_pos.x - FromDIP(m_left_road_length), (size.y / 2));
+                dc.DrawLine(start_x, (0), start_x, (size.y / 2));
             }
         }
     }
