@@ -6,6 +6,8 @@
 #include "PrintConfig.hpp"
 #include "PortableRandom.hpp"
 #include "libslic3r.h"
+#include <cmath>
+#include <functional>
 #include <queue>
 #include <cstdint>
 #include <cstddef>
@@ -30,12 +32,16 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
+#include <queue>
 
 namespace Slic3r
 {
     using namespace FilamentGroupUtils;
     static constexpr long long ENUM_THRESHOLD = 10000;
     static constexpr long long ENUM_EARLY_EXIT = 10000000;
+    // The dedup key stores each nozzle's set of filaments in a 64-bit mask. When every filament is pinned to a single nozzle
+    // there is only one assignment but any number of filaments, so the bit width is checked separately; anything it cannot handle goes to k-medoids.
+    static constexpr int ENUM_MAX_FILAMENT_NUM = 64;
     constexpr uint32_t GOLDEN_RATIO_32 = 0x9e3779b9;
 
     // The cost of matching one project filament to one printer slot, which the match-mode solver sums
@@ -51,6 +57,16 @@ namespace Slic3r
 
         const bool filament_id_match = !model_filament_id.empty() && model_filament_id == machine_filament_id;
         return weighted_color_cost + (filament_id_match ? 0 : 1);
+    }
+
+    static bool filament_diameter_matches_nozzle_volume(const FilamentGroupUtils::FilamentInfo& filament,
+                                                        NozzleVolumeType volume_type)
+    {
+        // Orca: BambuStudio gates 2.85 mm filament to its nvtTPU285 nozzle path. Orca has no 2.85 mm nozzle
+        // volume type, so there is no diameter-specific path to match and no nozzle is excluded here.
+        (void)filament;
+        (void)volume_type;
+        return true;
     }
 
     // clear the array and heap,save the groups in heap to the array
@@ -86,21 +102,43 @@ namespace Slic3r
         return nozzle.group_id == 0 ? 0 : std::max(nozzle.extruder_id, 0) + 1;
     }
 
-    static uint64_t fnv_hash_nozzle(int volume_type, int side, int loaded_filament = -1)
+    // Semantic hash used to deduplicate nozzle enumeration: diameter, flow type, side (see nozzle_side), loaded filament, capacity, support preference, whether it is the master nozzle
+    // and the print time looked up by nozzle index all affect whether two nozzles are interchangeable.
+    static uint64_t fnv_hash_nozzle(const std::string& diameter, int volume_type, int side, int loaded_filament, int capacity,
+                                    bool prefer_non_model, bool is_master, const std::vector<double>& print_time)
     {
         constexpr uint64_t FNV_OFFSET_BASIS = 14695981039346656037ULL;
         constexpr uint64_t FNV_PRIME        = 1099511628211ULL;
         constexpr uint64_t SALT_A           = 0xA5A5A5A5A5A5A5A5ULL;
         constexpr uint64_t SALT_B           = 0x5A5A5A5A5A5A5A5AULL;
         constexpr uint64_t SALT_C           = 0x3C3C3C3C3C3C3C3CULL;
+        constexpr uint64_t SALT_D           = 0x9696969696969696ULL;
+        constexpr uint64_t SALT_E           = 0xC3C3C3C3C3C3C3C3ULL;
+        constexpr uint64_t SALT_F           = 0x6969696969696969ULL;
 
         uint64_t h = FNV_OFFSET_BASIS;
+        for (unsigned char c : diameter) {
+            h ^= static_cast<uint64_t>(c);
+            h *= FNV_PRIME;
+        }
         h ^= static_cast<uint64_t>(volume_type) + SALT_A;
         h *= FNV_PRIME;
         h ^= static_cast<uint64_t>(side) + SALT_B;
         h *= FNV_PRIME;
         if (loaded_filament >= 0) {
             h ^= static_cast<uint64_t>(loaded_filament) + SALT_C;
+            h *= FNV_PRIME;
+        }
+        if (capacity >= 0) {
+            h ^= static_cast<uint64_t>(capacity) + SALT_D;
+            h *= FNV_PRIME;
+        }
+        h ^= static_cast<uint64_t>(prefer_non_model) + SALT_E;
+        h *= FNV_PRIME;
+        h ^= static_cast<uint64_t>(is_master) + SALT_F;
+        h *= FNV_PRIME;
+        for (double time : print_time) {
+            h ^= std::hash<double>{}(time);
             h *= FNV_PRIME;
         }
 
@@ -219,34 +257,129 @@ namespace Slic3r
         return evaluate_score(flush, change_time + print_time, true);
     }
 
-    static long long estimate_dedup_enum_count(int k, int n, const FilamentGroupContext& ctx)
+    // Search domain for enumeration: the set of nozzles each filament can be placed on. Diameter, flow type, owning extruder and geometric unprintable limits
+    // have already been merged into unplaceable_limits by rebuild_nozzle_unprintables; here they are inverted into positive candidate sets.
+    // If a filament cannot be placed on any nozzle, fall back to all nozzles, keeping the existing behaviour of "when the hard constraints have no solution, pick the best by soft constraints".
+    static std::vector<std::vector<int>> build_enum_candidates(int k,
+        const std::vector<unsigned int>& used_filaments,
+        const std::unordered_map<int, std::vector<int>>& unplaceable_limits)
     {
-        if (n <= 0 || k <= 0) return 0;
-
-        long long total = 1;
+        const int n = (int)used_filaments.size();
+        const std::vector<int> no_limit;
+        std::vector<std::vector<int>> candidates(n);
         for (int i = 0; i < n; ++i) {
-            total *= k;
-            if (total > ENUM_EARLY_EXIT) return total;
+            const auto it = unplaceable_limits.find(i);
+            const std::vector<int>& unplaceable = it != unplaceable_limits.end() ? it->second : no_limit;
+            for (int g = 0; g < k; ++g)
+                if (std::find(unplaceable.begin(), unplaceable.end(), g) == unplaceable.end())
+                    candidates[i].emplace_back(g);
+
+            if (candidates[i].empty()) {
+                BOOST_LOG_TRIVIAL(warning) << "filament_id=" << used_filaments[i] << " nozzle_num=" << k
+                                           << "filament fits no nozzle, fall back to all nozzles";
+                candidates[i].resize(k);
+                std::iota(candidates[i].begin(), candidates[i].end(), 0);
+            }
         }
+        return candidates;
+    }
 
-        if (k <= 1) return total;
+    // Number of assignments the enumeration will actually walk: the product of the filaments' candidate set sizes. Returns empty above ENUM_EARLY_EXIT,
+    // which both avoids overflowing the product and stops an over-limit size from being used as a loop bound.
+    static std::optional<long long> count_enum_assignments(const std::vector<std::vector<int>>& candidates)
+    {
+        long long total = 1;
+        for (const auto& cand : candidates) {
+            total *= (long long)cand.size();
+            if (total > ENUM_EARLY_EXIT) return std::nullopt;
+        }
+        return total;
+    }
 
-        int dedup_factor = 1;
-        std::map<uint64_t, int> nozzle_type_count;
-        for (const auto& nozzle : ctx.nozzle_info.nozzle_list) {
+    // Semantic hash each nozzle uses for enumeration dedup. Groupings on nozzles with the same hash are evaluated only once, so every field read
+    // by nozzle index during scoring must be in the hash: the capacity, prefer_non_model_filament and
+    // master_extruder_id read by calc_group_by_enum, and the print time read by TimeEvaluator::get_estimated_time.
+    static std::vector<uint64_t> build_nozzle_dedup_hashes(const FilamentGroupContext& ctx)
+    {
+        const int k = (int)ctx.nozzle_info.nozzle_list.size();
+        std::vector<uint64_t> hashes(k);
+        for (int nozzle_idx = 0; nozzle_idx < k; ++nozzle_idx) {
+            const auto& nozzle = ctx.nozzle_info.nozzle_list[nozzle_idx];
             auto it = ctx.nozzle_info.nozzle_status.find(nozzle.group_id);
             int loaded_filament = (it != ctx.nozzle_info.nozzle_status.end()) ? it->second : -1;
-            uint64_t hash = fnv_hash_nozzle(nozzle.volume_type, nozzle_side(nozzle), loaded_filament);
-            nozzle_type_count[hash]++;
+            int nozzle_capacity = nozzle_idx < (int)ctx.nozzle_info.per_nozzle_capacity.size() ?
+                ctx.nozzle_info.per_nozzle_capacity[nozzle_idx] : -1;
+            bool prefer_non_model = nozzle_idx < (int)ctx.machine_info.prefer_non_model_filament.size() &&
+                ctx.machine_info.prefer_non_model_filament[nozzle_idx];
+            bool is_master = nozzle_idx == ctx.machine_info.master_extruder_id;
+            // Read the same way as get_estimated_time, with missing entries counted as 0; it walks the same container, so the nozzle order is the same
+            std::vector<double> print_time;
+            if (ctx.speed_info.group_with_time)
+                for (const auto& filament_time : ctx.speed_info.filament_print_time) {
+                    auto time_it = filament_time.second.find(nozzle_idx);
+                    print_time.emplace_back(time_it != filament_time.second.end() ? time_it->second : 0.0);
+                }
+            hashes[nozzle_idx] = fnv_hash_nozzle(nozzle.diameter, nozzle.volume_type, nozzle_side(nozzle), loaded_filament, nozzle_capacity,
+                                                 prefer_non_model, is_master, print_time);
+        }
+        return hashes;
+    }
+
+    // Walk the product of the candidate sets, deduplicate by nozzle semantic hash, and collect the non-equivalent assignments. Deduplicating a plan is far
+    // cheaper than running full_evaluate on it (which reorders every layer and simulates filament changes), so collect them all first, then decide whether to evaluate.
+    // Returns empty when there are more than max_group_num plans: the carry starts from filament 0, so truncating to the first few plans would
+    // pin the high-numbered filaments to their first candidate nozzle; rather than use such a skewed subset, leave it to k-medoids to search globally.
+    static std::optional<std::vector<std::vector<int>>> collect_dedup_enum_groups(
+        const std::vector<std::vector<int>>& candidates,
+        const std::vector<uint64_t>& nozzle_hashes,
+        long long assignment_num,
+        long long max_group_num)
+    {
+        const int n = (int)candidates.size();
+        const int k = (int)nozzle_hashes.size();
+
+        auto vector_hash = [](const std::vector<uint64_t>& v) -> size_t {
+            size_t h = 0;
+            for (auto val : v) { h ^= val + GOLDEN_RATIO_32 + (h << 6) + (h >> 2); }
+            return h;
+        };
+        std::unordered_set<std::vector<uint64_t>, decltype(vector_hash)> seen(0, vector_hash);
+
+        std::vector<std::vector<int>> groups;
+        std::vector<int> choice_idx(n, 0);
+        std::vector<int> used_labels(n, 0);
+        std::vector<uint64_t> filament_mask_of_nozzle(k, 0);
+        std::vector<uint64_t> group_hashs;
+
+        for (long long assignment = 0; assignment < assignment_num; ++assignment) {
+            std::fill(filament_mask_of_nozzle.begin(), filament_mask_of_nozzle.end(), 0);
+            for (int i = 0; i < n; ++i) {
+                used_labels[i] = candidates[i][choice_idx[i]];
+                filament_mask_of_nozzle[used_labels[i]] |= (1ULL << i);
+            }
+
+            for (int i = 0; i < n; ++i) {
+                if (++choice_idx[i] < (int)candidates[i].size()) break;
+                choice_idx[i] = 0;
+            }
+
+            group_hashs.clear();
+            for (int nozzle_idx = 0; nozzle_idx < k; ++nozzle_idx) {
+                if (filament_mask_of_nozzle[nozzle_idx] == 0) continue;
+                uint64_t gh = nozzle_hashes[nozzle_idx];
+                gh ^= (std::hash<uint64_t>{}(filament_mask_of_nozzle[nozzle_idx]) + GOLDEN_RATIO_32 + (gh << 6) + (gh >> 2));
+                group_hashs.emplace_back(gh);
+            }
+            std::sort(group_hashs.begin(), group_hashs.end());
+            if (!seen.insert(group_hashs).second)
+                continue;
+
+            if ((long long)groups.size() >= max_group_num)
+                return std::nullopt;
+            groups.emplace_back(used_labels);
         }
 
-        for (auto& [hash, count] : nozzle_type_count) {
-            int factorial = 1;
-            for (int i = 2; i <= count; ++i) factorial *= i;
-            dedup_factor *= factorial;
-        }
-
-        return total / std::max(dedup_factor, 1);
+        return groups;
     }
 
     double FilamentGroup::calc_one_change_budget(const std::vector<unsigned int>& used_filaments) const
@@ -279,10 +412,9 @@ namespace Slic3r
     std::vector<int> FilamentGroup::calc_group_by_enum(
         int k,
         const std::vector<unsigned int>& used_filaments,
-        const std::unordered_map<int, std::vector<int>>& unplaceable_limits,
+        const std::vector<std::vector<int>>& enum_groups,
         int* cost)
     {
-        static constexpr int UNPLACEABLE_LIMIT_REWARD = 10000;
         static constexpr int MAX_SIZE_LIMIT_REWARD = 5000;
         static constexpr int SUPPORT_PREFER_REWARD = 100;
         static constexpr int BEST_FIT_LIMIT_REWARD = 10;
@@ -290,88 +422,41 @@ namespace Slic3r
         int n = (int)used_filaments.size();
         const double one_change_budget = calc_one_change_budget(used_filaments);
 
-        std::vector<std::vector<int>> candidates(n);
-        for (int i = 0; i < n; i++) {
-            std::unordered_set<int> group_set;
-            if (auto it = unplaceable_limits.find(i); it != unplaceable_limits.end()) {
-                for (int g = 0; g < k; g++) group_set.insert(g);
-                for (int g : it->second) group_set.erase(g);
-            } else {
-                for (int g = 0; g < k; g++) group_set.insert(g);
-            }
-            candidates[i].assign(group_set.begin(), group_set.end());
-        }
-
-        auto vector_equal = [](const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) -> bool {
-            if (a.size() != b.size()) return false;
-            for (size_t i = 0; i < a.size(); i++) {
-                if (a[i] != b[i]) return false;
-            }
-            return true;
-        };
-        auto vector_hash = [](const std::vector<uint64_t>& v) -> size_t {
-            size_t h = 0;
-            for (auto val : v) { h ^= val + GOLDEN_RATIO_32 + (h << 6) + (h >> 2); }
-            return h;
-        };
-        std::unordered_set<std::vector<uint64_t>, decltype(vector_hash), decltype(vector_equal)> group_set(0, vector_hash, vector_equal);
-        std::vector<uint64_t> group_hashs;
-
-        std::vector<size_t> nozzles_hash(k);
-        for (const auto& nozzle : ctx.nozzle_info.nozzle_list) {
-            if (nozzle.group_id < k) {
-                auto it = ctx.nozzle_info.nozzle_status.find(nozzle.group_id);
-                int loaded_filament = (it != ctx.nozzle_info.nozzle_status.end()) ? it->second : -1;
-                nozzles_hash[nozzle.group_id] = fnv_hash_nozzle(nozzle.volume_type, nozzle_side(nozzle), loaded_filament);
-            }
-        }
-
         std::vector<int> best_full_map(ctx.group_info.total_filament_num, ctx.machine_info.master_extruder_id);
         double best_score = std::numeric_limits<double>::max();
         int best_prefer_level = 0;
         int best_flush = 0;
 
-        const long long total = (long long)std::pow(k, n);
-        for (long long mask = 0; mask < total; mask++) {
-            long long num = mask;
-            std::unordered_map<int, std::vector<int>> nozzles_filaments;
+        // enum_groups has already been filtered by the hard constraints with equivalent plans removed; this only scores them.
+        for (const std::vector<int>& used_labels : enum_groups) {
+            std::vector<std::vector<int>> nozzles_filaments(k);
             std::vector<int> groups_count(k, 0);
-            std::vector<int> used_labels(n, 0);
-
             for (int i = 0; i < n; i++) {
-                int g_id = num % k;
-                num /= k;
-                used_labels[i] = g_id;
-                nozzles_filaments[g_id].emplace_back(i);
-                groups_count[g_id]++;
+                nozzles_filaments[used_labels[i]].emplace_back(i);
+                groups_count[used_labels[i]]++;
             }
 
-            // Hash dedup
-            group_hashs.clear();
-            for (auto& nf : nozzles_filaments) {
-                uint64_t filament_mask = 0;
-                for (int filament : nf.second) filament_mask |= (1ULL << filament);
-                size_t gh = nozzles_hash[nf.first];
-                gh ^= (std::hash<uint64_t>{}(filament_mask) + GOLDEN_RATIO_32 + (gh << 6) + (gh >> 2));
-                group_hashs.emplace_back(gh);
-            }
-            std::sort(group_hashs.begin(), group_hashs.end());
-            if (group_set.find(group_hashs) != group_set.end()) continue;
-            group_set.insert(group_hashs);
-
-            // Prefer level
+            // Prefer level: placeability is already guaranteed by the candidate sets, so only soft constraints are compared here.
             int prefer_level = 0;
-            int placeable_count = 0;
-            for (int i = 0; i < n; i++) {
-                if (std::find(candidates[i].begin(), candidates[i].end(), used_labels[i]) != candidates[i].end())
-                    placeable_count++;
-            }
-            prefer_level += placeable_count * UNPLACEABLE_LIMIT_REWARD;
 
+            // Per-nozzle capacity (indexed by nozzle group_id), provided by ctx for every machine.
+            const std::vector<int>& nozzle_caps = ctx.nozzle_info.per_nozzle_capacity;
             bool size_ok = true;
             for (int g = 0; g < k; g++) {
-                if (g < (int)ctx.machine_info.max_group_size.size() && groups_count[g] > ctx.machine_info.max_group_size[g])
+                if (g < (int)nozzle_caps.size() && groups_count[g] > nozzle_caps[g])
                     size_ok = false;
+            }
+            // Orca: without per-nozzle capacities, enforce the per-extruder group size (AMS slot limit) the way
+            // the previous solver did, summing each extruder's nozzles.
+            if (nozzle_caps.empty() && !ctx.machine_info.max_group_size.empty()) {
+                std::map<int, int> extruder_count;
+                for (int g = 0; g < k; g++)
+                    if (g < (int)ctx.nozzle_info.nozzle_list.size())
+                        extruder_count[ctx.nozzle_info.nozzle_list[g].extruder_id] += groups_count[g];
+                for (auto& [extruder_id, count] : extruder_count)
+                    if (extruder_id >= 0 && extruder_id < (int)ctx.machine_info.max_group_size.size() &&
+                        count > ctx.machine_info.max_group_size[extruder_id])
+                        size_ok = false;
             }
             if (size_ok)
                 prefer_level += MAX_SIZE_LIMIT_REWARD;
@@ -379,7 +464,7 @@ namespace Slic3r
             if (ctx.group_info.strategy == FGStrategy::BestFit) {
                 bool all_full = true;
                 for (int g = 0; g < k; g++) {
-                    if (g < (int)ctx.machine_info.max_group_size.size() && groups_count[g] < ctx.machine_info.max_group_size[g])
+                    if (g < (int)nozzle_caps.size() && groups_count[g] < nozzle_caps[g])
                         all_full = false;
                 }
                 if (all_full)
@@ -443,6 +528,18 @@ namespace Slic3r
         }
         PAM.set_cluster_group_size(cluster_size_limit);
 
+
+        // Per-nozzle capacity (ported from BambuStudio): a nozzle-rack slot may hold fewer filaments than the
+        // extruder-level group size.
+        if (!ctx.nozzle_info.per_nozzle_capacity.empty()) {
+            const auto& cap = ctx.nozzle_info.per_nozzle_capacity;
+            std::vector<int> per_nozzle_max(k, DEFAULT_CLUSTER_SIZE);
+            for (int nz = 0; nz < k; ++nz)
+                per_nozzle_max[nz] = (nz < (int)cap.size()) ? cap[nz] : DEFAULT_CLUSTER_SIZE;
+            PAM.set_max_cluster_size(per_nozzle_max);
+        }
+
+        // Orca: deterministic clustering budget instead of BambuStudio's wall-clock timeout.
         PAM.do_clustering(ctx, m_clustering_budget);
 
         m_memoryed_heap = PAM.get_memoryed_groups();
@@ -968,26 +1065,123 @@ namespace Slic3r
         m_cluster_labels = best_cluster_labels;
     }
 
+    FilamentGroupContext FilamentGroupContext::available_only(std::vector<int>& full_nozzle_ids) const
+    {
+        full_nozzle_ids.clear();
+
+        FilamentGroupContext compact = *this;
+
+        // Keep only installed nozzles and renumber group_id to a compact [0,k); full_nozzle_ids records compact id -> original id.
+        NozzleInfo compact_nozzle_info;
+        for (const auto& nozzle : nozzle_info.nozzle_list) {
+            const int full_id = nozzle.group_id;
+            if (!nozzle.installed)
+                continue;
+
+            const int compact_id = (int)full_nozzle_ids.size();
+            full_nozzle_ids.emplace_back(full_id);
+
+            MultiNozzleUtils::NozzleInfo compact_nozzle = nozzle;
+            compact_nozzle.group_id = compact_id;
+            compact_nozzle_info.nozzle_list.emplace_back(std::move(compact_nozzle));
+            // Orca: only carry per-nozzle capacities when the caller supplied them. Orca's callers do not fill
+            // per_nozzle_capacity yet; defaulting every nozzle to 1 here would make the solver treat each
+            // nozzle as single-filament, and an empty list makes it fall back to the per-extruder limit.
+            if (!nozzle_info.per_nozzle_capacity.empty())
+                compact_nozzle_info.per_nozzle_capacity.emplace_back(full_id >= 0 && full_id < (int)nozzle_info.per_nozzle_capacity.size() ? nozzle_info.per_nozzle_capacity[full_id] : 1);
+            compact_nozzle_info.extruder_nozzle_list[nozzle.extruder_id].emplace_back(compact_id);
+
+            if (auto it = nozzle_info.nozzle_status.find(full_id); it != nozzle_info.nozzle_status.end())
+                compact_nozzle_info.nozzle_status[compact_id] = it->second;
+        }
+        compact.nozzle_info = std::move(compact_nozzle_info);
+
+        // master_extruder_id / prefer_non_model_filament are used by nozzle id in the flush algorithm, so they must be converted together with nozzle_info
+        // into the compact space (master_extruder_id also serves as the default nozzle slot).
+        auto& machine = compact.machine_info;
+        machine.master_extruder_id = 0;
+        for (int i = 0; i < (int)full_nozzle_ids.size(); ++i)
+            if (full_nozzle_ids[i] == this->machine_info.master_extruder_id) { machine.master_extruder_id = i; break; }
+
+        const auto& full_prefer = this->machine_info.prefer_non_model_filament;
+        machine.prefer_non_model_filament.clear();
+        for (int full_id : full_nozzle_ids)
+            machine.prefer_non_model_filament.push_back(full_id >= 0 && full_id < (int)full_prefer.size() && full_prefer[full_id]);
+
+        return compact;
+    }
+
+    // Map the compact nozzle ids in the filament map back to the original nozzle ids
+    static void map_to_full_nozzle_ids(std::vector<int>& filament_to_nozzle, const std::vector<int>& full_nozzle_ids)
+    {
+        for (int& nozzle_id : filament_to_nozzle)
+            if (nozzle_id >= 0 && nozzle_id < static_cast<int>(full_nozzle_ids.size()))
+                nozzle_id = full_nozzle_ids[nozzle_id];
+    }
+
     std::vector<int> FilamentGroup::calc_min_flush_group(int* cost)
     {
         auto used_filaments = collect_sorted_used_filaments(ctx.model_info.layer_filaments);
-        int n = (int)used_filaments.size();
-        int k = (int)ctx.nozzle_info.nozzle_list.size();
+        int  n              = (int)used_filaments.size();
+
+        // Group only on available nozzles: enum/k-medoids treat capacity as a soft reward, so empty slots must be removed from the candidates (this also shrinks k^n).
+        // available_only converts nozzle_info and the machine fields used by nozzle id into the compact space together.
+        std::vector<int>     full_nozzle_ids; // compact id -> original id
+        FilamentGroupContext available_ctx = ctx.available_only(full_nozzle_ids);
+        if (full_nozzle_ids.empty())
+            throw Slic3r::RuntimeError("No valid nozzle found. Please check nozzle count.");
+
+        FilamentGroup available_group(available_ctx);
+        available_group.get_custom_seq = get_custom_seq;
+        available_group.set_clustering_budget(m_clustering_budget); // Orca: carry the deterministic budget
+        int k = (int)available_ctx.nozzle_info.nozzle_list.size();
 
         std::unordered_map<int, std::vector<int>> unplaceable_limits;
-        extract_unprintable_limit_indices(ctx.model_info.unprintable_filaments, used_filaments, unplaceable_limits);
-        unplaceable_limits = rebuild_nozzle_unprintables(used_filaments, unplaceable_limits, ctx.group_info.filament_volume_map);
+        extract_unprintable_limit_indices(available_ctx.model_info.unprintable_filaments, used_filaments, unplaceable_limits);
+        unplaceable_limits = available_group.rebuild_nozzle_unprintables(used_filaments, unplaceable_limits, available_ctx.group_info.filament_volume_map);
+
+        // In multi-diameter mode, if a filament with an explicitly chosen nozzle diameter cannot be placed on any available nozzle (e.g. the rack has no nozzle of that diameter), fail with an error rather than letting the soft-constraint fallback assign it to a nozzle of the wrong diameter.
+        for (int fidx = 0; fidx < n; ++fidx) {
+            const unsigned int filament_id = used_filaments[fidx];
+            if (filament_id >= available_ctx.model_info.selected_nozzle_diameters.size() ||
+                available_ctx.model_info.selected_nozzle_diameters[filament_id].empty())
+                continue;
+            const auto it = unplaceable_limits.find(fidx);
+            if (it != unplaceable_limits.end() && static_cast<int>(it->second.size()) >= k)
+                throw Slic3r::RuntimeError("Nozzle assignment error: no nozzle matches the diameter and flow selected for one of the filaments. Please check the nozzle setup.");
+        }
 
         m_memoryed_heap = MemoryedGroupHeap();
         std::vector<int> result;
 
-        long long estimated = estimate_dedup_enum_count(k, n, ctx);
-        if (estimated < ENUM_THRESHOLD)
-            result = calc_group_by_enum(k, used_filaments, unplaceable_limits, cost);
-        else
-            result = calc_group_by_kmedoids(k, used_filaments, unplaceable_limits, cost);
+        // Enumeration cost depends on how many assignments are walked and how many distinct (deduplicated)
+        // plans need a full evaluation. Hard constraints (diameter, flow type) are applied to the candidate
+        // sets first, so both sizes are measured on the pruned space (ported from BambuStudio).
+        const auto candidates = build_enum_candidates(k, used_filaments, unplaceable_limits);
+        const auto assignment_num = count_enum_assignments(candidates);
 
-        change_memoryed_heaps_to_arrays(m_memoryed_heap, ctx.group_info.total_filament_num, used_filaments, m_memoryed_groups);
+        std::optional<std::vector<std::vector<int>>> enum_groups;
+        if (n <= ENUM_MAX_FILAMENT_NUM && assignment_num)
+            enum_groups = collect_dedup_enum_groups(candidates, build_nozzle_dedup_hashes(available_ctx),
+                                                    *assignment_num, ENUM_THRESHOLD);
+
+        if (enum_groups)
+            result = available_group.calc_group_by_enum(k, used_filaments, *enum_groups, cost);
+        else {
+            const char* reason = n > ENUM_MAX_FILAMENT_NUM ? "too many filaments"
+                               : !assignment_num           ? "assignment space too large"
+                                                           : "too many distinct groups";
+            BOOST_LOG_TRIVIAL(warning) << "filament_num=" << n << " nozzle_num=" << k
+                                       << (assignment_num ? " assignment_num=" + std::to_string(*assignment_num) : std::string())
+                                       << " fall back to kmedoids, " << reason;
+            result = available_group.calc_group_by_kmedoids(k, used_filaments, unplaceable_limits, cost);
+        }
+
+        map_to_full_nozzle_ids(result, full_nozzle_ids);
+
+        change_memoryed_heaps_to_arrays(available_group.m_memoryed_heap, ctx.group_info.total_filament_num, used_filaments, m_memoryed_groups);
+        for (auto& memoryed_group : m_memoryed_groups)
+            map_to_full_nozzle_ids(memoryed_group, full_nozzle_ids);
 
         return result;
     }
@@ -1107,6 +1301,7 @@ namespace Slic3r
                 return calc_filament_group_for_match(cost);
         }
         catch (const FilamentGroupException&) {
+            BOOST_LOG_TRIVIAL(warning) << "filament group match mode failed, falling back to flush mode";
         }
 
         return calc_filament_group_for_flush(cost);
@@ -1280,7 +1475,7 @@ namespace Slic3r
             return ungrouped_filaments;
             };
 
-        std::vector<int> group(ctx.group_info.total_filament_num, ctx.machine_info.master_extruder_id);
+        std::vector<int> group(ctx.group_info.total_filament_num, 0);
         std::vector<int> ungrouped_filaments;
 
         auto unlink_limits_full = build_unlink_limits(l_nodes, r_nodes, [&used_filament_list, &machine_filament_list, is_extruder_filament_compatible](int used_filament_idx, int machine_filament_idx) {
@@ -1408,9 +1603,14 @@ namespace Slic3r
             std::vector<int> unprintable_nozzles;
             for(size_t nozzle_idx =0 ;nozzle_idx < ctx.nozzle_info.nozzle_list.size(); ++nozzle_idx){
                 auto nozzle_info = ctx.nozzle_info.nozzle_list[nozzle_idx];
+                const unsigned int filament_id = used_filaments[fidx];
+                const bool diameter_mismatch = filament_id < ctx.model_info.selected_nozzle_diameters.size() &&
+                    !ctx.model_info.selected_nozzle_diameters[filament_id].empty() &&
+                    ctx.model_info.selected_nozzle_diameters[filament_id] != nozzle_info.diameter;
 
                 if(std::find(unexpected_extruders.begin(), unexpected_extruders.end(), nozzle_info.extruder_id)!= unexpected_extruders.end() || (expected_volume!=nvtHybrid && expected_volume != nozzle_info.volume_type) ||
-                  (unprintable_volumes.count(nozzle_info.volume_type) != 0))
+                  !filament_diameter_matches_nozzle_volume(ctx.model_info.filament_info[filament_id], nozzle_info.volume_type) ||
+                  (unprintable_volumes.count(nozzle_info.volume_type) != 0) || diameter_mismatch)
                     unprintable_nozzles.push_back(nozzle_idx);
             }
             if(unprintable_nozzles.empty())
@@ -1442,9 +1642,276 @@ namespace Slic3r
         FilamentGroupContext new_ctx = ctx;
         auto used_filaments = collect_sorted_used_filaments(ctx.model_info.layer_filaments);
         pin_filaments_to_extruders(new_ctx, used_filaments, filament_extruder_map);
-        new_ctx.machine_info.max_group_size.assign(new_ctx.machine_info.max_group_size.size(), std::numeric_limits<int>::max());
+        // Finite "no extra limit" value, see calc_filament_group_for_manual_multi_nozzle: INT_MAX
+        // overflows have_enough_size() and disables the per-nozzle capacity that spreads fixed nozzles.
+        int group_cap = std::max(1, new_ctx.group_info.total_filament_num);
+        new_ctx.machine_info.max_group_size.assign(new_ctx.machine_info.max_group_size.size(), group_cap);
         FilamentGroup fg(new_ctx);
         return fg.calc_filament_group_for_flush();
+    }
+
+    bool has_installed_loaded_nozzle(const FilamentGroupContext& ctx)
+    {
+        for (const auto& loaded : ctx.machine_info.nozzle_loaded_filaments) {
+            if (!loaded.valid)
+                continue;
+            for (const auto& nozzle : ctx.nozzle_info.nozzle_list) {
+                if (nozzle.installed && nozzle.group_id == loaded.nozzle_id)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    std::vector<int> calc_filament_group_for_nozzle_match(FilamentGroupContext &ctx)
+    {
+        using namespace FlushPredict;
+
+        auto             used_filaments = collect_sorted_used_filaments(ctx.model_info.layer_filaments);
+
+        struct LoadedNozzle {
+            const NozzleLoadedFilamentInfo*     filament;
+            MultiNozzleUtils::NozzleInfo        nozzle;
+        };
+
+        // 1. Collect the inlets the printer has confirmed as "filament loaded in the nozzle".
+        //    One physical nozzle may be bound to several load/unload slots; group them by nozzle_id here, and they still take part in matching as separate candidate filaments later.
+        std::unordered_map<int, std::vector<const NozzleLoadedFilamentInfo *>> loaded_filament_map;
+        for (const auto &loaded : ctx.machine_info.nozzle_loaded_filaments) {
+            if (loaded.valid)
+                loaded_filament_map[loaded.nozzle_id].emplace_back(&loaded);
+        }
+
+        std::vector<LoadedNozzle> loaded_nozzles;
+        for (const auto &nozzle : ctx.nozzle_info.nozzle_list) {
+            auto loaded = loaded_filament_map.find(nozzle.group_id);
+            if (!nozzle.installed || loaded == loaded_filament_map.end())
+                continue;
+            for (const auto* filament : loaded->second)
+                loaded_nozzles.push_back({ filament, nozzle });
+        }
+
+        // No project filaments, or no usable loaded filament: fall back to flush-based assignment. In the latter case the virtual nozzles were already added when the context was built.
+        if (used_filaments.empty() || loaded_nozzles.empty()) {
+            FilamentGroup fg(ctx);
+            return fg.calc_filament_group_for_flush();
+        }
+
+        // 2. Build the matching graph nodes: the left side is the filaments the project actually uses, the right side is the printer's loaded inlets.
+        //    The right side still comes only from the real nozzle_list; virtual nozzles are not added here.
+        std::vector<int> l_nodes(used_filaments.size());
+        std::iota(l_nodes.begin(), l_nodes.end(), 0);
+        std::vector<int> r_nodes(loaded_nozzles.size());
+        std::iota(r_nodes.begin(), r_nodes.end(), 0);
+
+        // Multi-diameter hard constraint, shared by the loaded-nozzle matching and the unmatched
+        // fallback: a filament may only sit on a nozzle whose diameter its preset works at. Type and
+        // color alone carry no diameter information, so without this a 0.4-only filament can be
+        // matched onto a loaded 0.2 nozzle just because both hold the same material.
+        auto diameter_matches = [&ctx](int filament_id, const MultiNozzleUtils::NozzleInfo &nozzle) {
+            if (filament_id < 0 || filament_id >= static_cast<int>(ctx.model_info.selected_nozzle_diameters.size()))
+                return true;
+            const std::string &selected = ctx.model_info.selected_nozzle_diameters[filament_id];
+            return selected.empty() || selected == nozzle.diameter;
+        };
+
+        // 3. Define hard constraints: an edge is allowed only when material type, support usage, unprintable limits, nozzle diameter and nozzle flow type are all compatible.
+        auto can_match = [&ctx, &used_filaments, &loaded_nozzles, &diameter_matches](int used_filament_idx, int loaded_idx) {
+            int         filament_id = used_filaments[used_filament_idx];
+            const auto &model       = ctx.model_info.filament_info[filament_id];
+            const auto &loaded      = *loaded_nozzles[loaded_idx].filament;
+            const auto &nozzle      = loaded_nozzles[loaded_idx].nozzle;
+
+            if (model.type != loaded.type || model.is_support != loaded.is_support)
+                return false;
+
+            if (!diameter_matches(filament_id, nozzle))
+                return false;
+
+            if (!filament_diameter_matches_nozzle_volume(model, nozzle.volume_type))
+                return false;
+
+            if (nozzle.extruder_id >= 0 && nozzle.extruder_id < static_cast<int>(ctx.model_info.unprintable_filaments.size()) &&
+                ctx.model_info.unprintable_filaments[nozzle.extruder_id].count(filament_id) != 0)
+                return false;
+
+            if (filament_id >= 0 && filament_id < static_cast<int>(ctx.group_info.filament_volume_map.size())) {
+                NozzleVolumeType expected_volume = static_cast<NozzleVolumeType>(ctx.group_info.filament_volume_map[filament_id]);
+                if (expected_volume != nvtHybrid && expected_volume != nozzle.volume_type) return false;
+            }
+
+            auto volume_iter = ctx.model_info.unprintable_volumes.find(filament_id);
+            if (volume_iter != ctx.model_info.unprintable_volumes.end() && volume_iter->second.count(nozzle.volume_type) != 0) return false;
+
+            return true;
+        };
+
+        // 4. Build the cost matrix and the forbidden-edge table: incompatible edges go into unlink_limits; compatible edges get a matching cost from colour and filament sub-type.
+        //    If one fixed nozzle has several candidate filaments (e.g. the filament in the nozzle plus a preloaded slot or external spool), later candidates get a small cost bias so the filament currently in the nozzle is preferred.
+        std::vector<float> nozzle_secondary_tray_penalty(loaded_nozzles.size(), 0.0f);
+        {
+            std::unordered_set<int> seen_fixed_nozzle_groups;
+            for (size_t j = 0; j < loaded_nozzles.size(); ++j) {
+                const int group_id = loaded_nozzles[j].nozzle.group_id;
+                const int cap = (group_id >= 0 && group_id < static_cast<int>(ctx.nozzle_info.per_nozzle_capacity.size()))
+                                    ? ctx.nozzle_info.per_nozzle_capacity[group_id]
+                                    : 1;
+                if (cap <= 1 && !seen_fixed_nozzle_groups.insert(group_id).second)
+                    nozzle_secondary_tray_penalty[j] = 1.0f;
+            }
+        }
+        std::vector<std::vector<float>> cost_matrix(used_filaments.size(), std::vector<float>(loaded_nozzles.size(), 0.0f));
+        std::unordered_map<int, std::vector<int>> unlink_limits;
+        for (size_t i = 0; i < used_filaments.size(); ++i) {
+            const int   filament_id = used_filaments[i];
+            const auto &model       = ctx.model_info.filament_info[filament_id];
+            // Read the project filament's sub-type; if it is missing, match by colour only.
+            const std::string model_filament_id = filament_id < ctx.model_info.filament_ids.size()
+                                                      ? ctx.model_info.filament_ids[filament_id]
+                                                      : std::string();
+            for (size_t j = 0; j < loaded_nozzles.size(); ++j) {
+                if (!can_match(static_cast<int>(i), static_cast<int>(j))) {
+                    unlink_limits[static_cast<int>(i)].emplace_back(static_cast<int>(j));
+                    continue;
+                }
+                const auto &loaded = *loaded_nozzles[j].filament;
+                float       cost   = calc_color_distance(RGBColor(model.color.r, model.color.g, model.color.b), RGBColor(loaded.color.r, loaded.color.g, loaded.color.b));
+                cost_matrix[i][j] = calc_match_mode_cost(cost, model_filament_id, loaded.filament_id,
+                                                         static_cast<int>(used_filaments.size())) +
+                                    nozzle_secondary_tray_penalty[j];
+            }
+        }
+
+        // 5. Convert the matching result into "project filament -> nozzle group_id".
+        //    Real nozzles use up their own capacity first; if one real nozzle is matched to several project filaments, those beyond its capacity are assigned using the unmatched-filament strategy.
+        auto build_match_result = [&ctx, &used_filaments, &loaded_nozzles, &diameter_matches, &cost_matrix, &nozzle_secondary_tray_penalty](const std::vector<int> &match) {
+            std::vector<int> group(ctx.group_info.total_filament_num, ctx.machine_info.master_extruder_id);
+            std::unordered_map<int, int> remaining_capacity;
+
+            // 5.1 Initialise the remaining capacity of each real nozzle.
+            //     No capacity is reserved for virtual nozzles here; a virtual nozzle is only created when a real match overflows.
+            for (const auto& nozzle : ctx.nozzle_info.nozzle_list) {
+                int cap = 1;
+                if (nozzle.group_id >= 0 && nozzle.group_id < static_cast<int>(ctx.nozzle_info.per_nozzle_capacity.size()))
+                    cap = ctx.nozzle_info.per_nozzle_capacity[nozzle.group_id];
+                remaining_capacity[nozzle.group_id] = cap;
+            }
+
+            // 5.2 Append a virtual nozzle: it inherits the overflowed real nozzle's properties and only gets a new group_id.
+            //     This keeps the virtual nozzle's diameter, flow type and extruder_id the same as the real nozzle's.
+            auto append_virtual_nozzle = [&ctx](const MultiNozzleUtils::NozzleInfo& source_nozzle) {
+                const int group_id = static_cast<int>(ctx.nozzle_info.nozzle_list.size());
+                MultiNozzleUtils::NozzleInfo virtual_nozzle = source_nozzle;
+                virtual_nozzle.group_id  = group_id;
+                virtual_nozzle.installed = true;
+                ctx.nozzle_info.nozzle_list.emplace_back(std::move(virtual_nozzle));
+                ctx.nozzle_info.per_nozzle_capacity.emplace_back(1);
+                return group_id;
+            };
+
+            // 5.3 The fallback assignment only handles project filaments that "matched no loaded inlet".
+            //     These filaments have no best colour target, but must still satisfy the unprintable, nozzle diameter and flow type constraints.
+            auto can_place_unloaded = [&ctx, &diameter_matches](int filament_id, const MultiNozzleUtils::NozzleInfo& nozzle) {
+                if (!nozzle.installed)
+                    return false;
+                if (!diameter_matches(filament_id, nozzle))
+                    return false;
+                if (!filament_diameter_matches_nozzle_volume(ctx.model_info.filament_info[filament_id], nozzle.volume_type))
+                    return false;
+                if (nozzle.extruder_id >= 0 && nozzle.extruder_id < static_cast<int>(ctx.model_info.unprintable_filaments.size()) &&
+                    ctx.model_info.unprintable_filaments[nozzle.extruder_id].count(filament_id) != 0)
+                    return false;
+                if (filament_id >= 0 && filament_id < static_cast<int>(ctx.group_info.filament_volume_map.size())) {
+                    NozzleVolumeType expected_volume = static_cast<NozzleVolumeType>(ctx.group_info.filament_volume_map[filament_id]);
+                    if (expected_volume != nvtHybrid && expected_volume != nozzle.volume_type) return false;
+                }
+                auto volume_iter = ctx.model_info.unprintable_volumes.find(filament_id);
+                if (volume_iter != ctx.model_info.unprintable_volumes.end() && volume_iter->second.count(nozzle.volume_type) != 0) return false;
+                return true;
+            };
+
+            auto is_fixed_nozzle = [&ctx](const MultiNozzleUtils::NozzleInfo& nozzle) {
+                if (nozzle.group_id >= 0 && nozzle.group_id < static_cast<int>(ctx.nozzle_info.per_nozzle_capacity.size()))
+                    return ctx.nozzle_info.per_nozzle_capacity[nozzle.group_id] <= 1;
+                return true;
+            };
+
+            // 5.4 Unmatched filaments have no loaded inlet to go by, so fall back on ordinary capacity:
+            //     assign to fixed nozzles with spare capacity first (nozzles 2-9), and only to the AMS nozzle (head 1) when no fixed nozzle has room;
+            //     if all compatible nozzles are full, append a virtual nozzle of the same type; if there is no compatible nozzle, fail with an error.
+            auto assign_unmatched = [&](int filament_id) {
+                std::optional<MultiNozzleUtils::NozzleInfo> virtual_nozzle_source;
+                for (bool prefer_fixed : { true, false }) {
+                    for (const auto& nozzle : ctx.nozzle_info.nozzle_list) {
+                        if (is_fixed_nozzle(nozzle) != prefer_fixed)
+                            continue;
+                        if (!can_place_unloaded(filament_id, nozzle))
+                            continue;
+
+                        if (!virtual_nozzle_source)
+                            virtual_nozzle_source = nozzle;
+
+                        int& cap = remaining_capacity[nozzle.group_id];
+                        if (cap <= 0)
+                            continue;
+                        --cap;
+                        return nozzle.group_id;
+                    }
+                }
+
+                // When there is a compatible nozzle but its real capacity is full, append a virtual nozzle of the same type, keeping the "one filament per nozzle" grouping rule.
+                if (virtual_nozzle_source)
+                    return append_virtual_nozzle(*virtual_nozzle_source);
+
+                throw Slic3r::RuntimeError("Nozzle assignment error: no compatible nozzle is available for the unmatched filament. Please check the nozzle setup or regroup.");
+            };
+
+            // 5.5 Apply the matching result: for each fixed nozzle, prefer to keep the filament currently loaded in it;
+            //     extra preloaded-slot filaments and unmatched filaments are all assigned with the fixed-nozzle-first strategy.
+            std::vector<size_t> matched_indices;
+            std::vector<size_t> unmatched_indices;
+            for (size_t idx = 0; idx < match.size(); ++idx) {
+                if (match[idx] == MaxFlowGraph::INVALID_ID)
+                    unmatched_indices.push_back(idx);
+                else
+                    matched_indices.push_back(idx);
+            }
+
+            std::stable_sort(matched_indices.begin(), matched_indices.end(), [&](size_t a, size_t b) {
+                const float pen_a = nozzle_secondary_tray_penalty[match[a]];
+                const float pen_b = nozzle_secondary_tray_penalty[match[b]];
+                if (pen_a != pen_b)
+                    return pen_a < pen_b;
+                const float cost_a = cost_matrix[a][match[a]];
+                const float cost_b = cost_matrix[b][match[b]];
+                if (cost_a != cost_b)
+                    return cost_a < cost_b;
+                return match[a] < match[b];
+            });
+
+            for (size_t idx : matched_indices) {
+                const int filament_id = used_filaments[idx];
+                const auto& matched_nozzle = loaded_nozzles[match[idx]].nozzle;
+                int& cap = remaining_capacity[matched_nozzle.group_id];
+                if (cap > 0) {
+                    --cap;
+                    group[filament_id] = matched_nozzle.group_id;
+                } else {
+                    unmatched_indices.push_back(idx);
+                }
+            }
+
+            for (size_t idx : unmatched_indices) {
+                const int filament_id = used_filaments[idx];
+                group[filament_id] = assign_unmatched(static_cast<int>(filament_id));
+            }
+            return group;
+        };
+
+        // 6. Run the matching: each loaded-slot node has a capacity of 1 (one-to-one matching); the capacity limit of a shared fixed nozzle is resolved to a single choice when the result is applied.
+        std::vector<int> v_capacity(loaded_nozzles.size(), 1);
+        MatchModeGroupSolver solver(cost_matrix, l_nodes, r_nodes, v_capacity, unlink_limits);
+        return build_match_result(solver.solve());
     }
 
     std::vector<FilamentPlanRes> plan_filament_nozzle_mapping_and_order(const FilamentGroupContext &ctx)
@@ -1584,7 +2051,8 @@ namespace Slic3r
         auto used_filaments = collect_sorted_used_filaments(ctx.model_info.layer_filaments);
         pin_filaments_to_extruders(new_ctx, used_filaments, filament_map_manual);
 
-        new_ctx.machine_info.max_group_size.assign(new_ctx.machine_info.max_group_size.size(), std::numeric_limits<int>::max());
+        int group_cap = std::max(1, new_ctx.group_info.total_filament_num);
+        new_ctx.machine_info.max_group_size.assign(new_ctx.machine_info.max_group_size.size(), group_cap);
         FilamentGroup fg(new_ctx);
         return fg.calc_filament_group_for_flush();
     }

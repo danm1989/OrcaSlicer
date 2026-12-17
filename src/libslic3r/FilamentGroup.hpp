@@ -82,6 +82,7 @@ namespace Slic3r
             std::vector<std::vector<unsigned int>> layer_filaments;
             std::vector<FilamentGroupUtils::FilamentInfo> filament_info;
             std::vector<std::string> filament_ids;
+            std::vector<std::string> selected_nozzle_diameters;
             std::vector<std::set<int>> unprintable_filaments;
             std::map<int, std::set<NozzleVolumeType>> unprintable_volumes;
         } model_info;
@@ -99,6 +100,7 @@ namespace Slic3r
         struct MachineInfo {
             std::vector<int> max_group_size;
             std::vector<std::vector<FilamentGroupUtils::MachineFilamentInfo>> machine_filament_info;
+            std::vector<FilamentGroupUtils::NozzleLoadedFilamentInfo>         nozzle_loaded_filaments;
             std::vector<bool> prefer_non_model_filament;
             int master_extruder_id;
         } machine_info;
@@ -116,7 +118,14 @@ namespace Slic3r
             std::map<int, std::vector<int>> extruder_nozzle_list;
             std::vector<MultiNozzleUtils::NozzleInfo> nozzle_list;
             std::unordered_map<int, int> nozzle_status;
+            // Explicit per-nozzle filament capacity, indexed by nozzle group_id (== nozzle_list index).
+            // Used by the single-extruder  model (AMS nozzle = AMS slots + native Ext, fixed nozzles = 1,
+            // empty slots = 0). Empty -> fall back to the flush-based heuristic.
+            std::vector<int> per_nozzle_capacity;
         } nozzle_info;
+
+        // Keep only available (installed) nozzles and renumber them to a compact [0,k); full_nozzle_ids records compact id -> original id.
+        FilamentGroupContext available_only(std::vector<int>& full_nozzle_ids) const;
     };
 
     std::vector<int> select_best_group_for_ams(const std::vector<std::vector<int>> &filament_to_nozzles,
@@ -182,8 +191,9 @@ namespace Slic3r
     private:
         std::vector<int> calc_min_flush_group(int* cost = nullptr);
 
+        // enum_groups are assignments already filtered by the hard constraints with equivalent ones removed; each has the same length as used_filaments
         std::vector<int> calc_group_by_enum(int k, const std::vector<unsigned int>& used_filaments,
-            const std::unordered_map<int, std::vector<int>>& unplaceable_limits, int* cost = nullptr);
+            const std::vector<std::vector<int>>& enum_groups, int* cost = nullptr);
         std::vector<int> calc_group_by_kmedoids(int k, const std::vector<unsigned int>& used_filaments,
             const std::unordered_map<int, std::vector<int>>& unplaceable_limits, int* cost = nullptr);
 
@@ -212,6 +222,11 @@ namespace Slic3r
     std::vector<int> calc_filament_group_for_manual_multi_nozzle(const std::vector<int>& filament_map_manual,const FilamentGroupContext& ctx);
 
     std::vector<int> calc_filament_group_for_match_multi_nozzle(const FilamentGroupContext& ctx);
+
+    // Whether any installed nozzle has valid loaded filament.
+    bool has_installed_loaded_nozzle(const FilamentGroupContext& ctx);
+
+    std::vector<int> calc_filament_group_for_nozzle_match(FilamentGroupContext &ctx);
 
     struct FilamentPlanRes
     {

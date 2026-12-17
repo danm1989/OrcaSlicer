@@ -37,10 +37,9 @@ namespace Slic3r
             Color color;
             std::string type;
             bool is_support;
-            // How this filament is used across the model. Orca's shipping grouping
-            // algorithm does not read it yet; defaulted so a default-built FilamentInfo
-            // is deterministic. The nozzle-centric engine consumes it later.
+            // How this filament is used across the model. Defaulted so a default-built FilamentInfo is deterministic.
             FilamentUsageType usage_type = FilamentUsageType::ModelOnly;
+            float diameter{0.f};
         };
 
         struct MachineFilamentInfo: public FilamentInfo {
@@ -54,6 +53,24 @@ namespace Slic3r
             bool operator<(const MachineFilamentInfo& other) const;
         };
 
+        struct NozzleLoadedFilamentInfo : public FilamentInfo
+        {
+            int         nozzle_id = -1;
+            std::string filament_id;
+            bool        valid = false;
+
+            bool operator==(const NozzleLoadedFilamentInfo& other) const
+            {
+                return nozzle_id == other.nozzle_id &&
+                    filament_id == other.filament_id &&
+                    valid == other.valid &&
+                    color == other.color &&
+                    type == other.type &&
+                    is_support == other.is_support &&
+                    usage_type == other.usage_type &&
+                    diameter == other.diameter;
+            }
+        };
 
         class FilamentGroupException: public std::exception {
         public:
