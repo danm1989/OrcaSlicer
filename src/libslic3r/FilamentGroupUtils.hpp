@@ -37,9 +37,7 @@ namespace Slic3r
             Color color;
             std::string type;
             bool is_support;
-            // How this filament is used across the model. Orca's shipping grouping
-            // algorithm does not read it yet; defaulted so a default-built FilamentInfo
-            // is deterministic. The nozzle-centric engine consumes it later.
+            // How this filament is used across the model. Defaulted so a default-built FilamentInfo is deterministic.
             FilamentUsageType usage_type = FilamentUsageType::ModelOnly;
             // Filament diameter in mm; 0 means unknown. Keeps 2.85mm filament on the dedicated
             // TPU285 hotend and 1.75mm filament off it (H3C), even for custom filaments whose

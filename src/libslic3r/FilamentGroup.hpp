@@ -127,6 +127,9 @@ namespace Slic3r
             // per-extruder max_group_size. Ported from BambuStudio.
             std::vector<int> per_nozzle_capacity;
         } nozzle_info;
+
+        // Keep only available (installed) nozzles and renumber them to a compact [0,k); full_nozzle_ids records compact id -> original id.
+        FilamentGroupContext available_only(std::vector<int>& full_nozzle_ids) const;
     };
 
     std::vector<int> select_best_group_for_ams(const std::vector<std::vector<int>> &filament_to_nozzles,
@@ -192,8 +195,9 @@ namespace Slic3r
     private:
         std::vector<int> calc_min_flush_group(int* cost = nullptr);
 
+        // enum_groups are assignments already filtered by the hard constraints with equivalent ones removed; each has the same length as used_filaments
         std::vector<int> calc_group_by_enum(int k, const std::vector<unsigned int>& used_filaments,
-            const std::unordered_map<int, std::vector<int>>& unplaceable_limits, int* cost = nullptr);
+            const std::vector<std::vector<int>>& enum_groups, int* cost = nullptr);
         std::vector<int> calc_group_by_kmedoids(int k, const std::vector<unsigned int>& used_filaments,
             const std::unordered_map<int, std::vector<int>>& unplaceable_limits, int* cost = nullptr);
 
