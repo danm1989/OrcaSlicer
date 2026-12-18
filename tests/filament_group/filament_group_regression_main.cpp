@@ -414,6 +414,47 @@ static std::vector<int> grouped_extruders(const FilamentGroupContext& ctx)
     return extruders;
 }
 
+// An H2C with a Vortek rack: one nozzle on the left extruder and `rack_nozzles` on the right one.
+static FilamentGroupContext rack_context(int filament_count, int rack_nozzles, float flush)
+{
+    std::vector<FilamentGroupUtils::FilamentInfo> filaments;
+    std::vector<unsigned int> all;
+    for (int i = 0; i < filament_count; ++i) {
+        filaments.push_back(filament("#808080", "PLA"));
+        all.push_back(i);
+    }
+    auto ctx = two_extruder_context(filaments, std::vector<std::vector<unsigned int>>(20, all), flush);
+    ctx.nozzle_info.nozzle_list = {{"0.4", NozzleVolumeType::nvtStandard, 0, 0}};
+    ctx.nozzle_info.extruder_nozzle_list = {{0, {0}}, {1, {}}};
+    for (int i = 1; i <= rack_nozzles; ++i) {
+        ctx.nozzle_info.nozzle_list.push_back({"0.4", NozzleVolumeType::nvtStandard, 1, i});
+        ctx.nozzle_info.extruder_nozzle_list[1].push_back(i);
+    }
+    ctx.machine_info.max_group_size = {filament_count, filament_count};
+    return ctx;
+}
+
+TEST_CASE("Hotend rack gives every filament its own nozzle when there are enough nozzles", "[filament_group]") {
+    // Flushing is free here, so sharing a nozzle would save hotend swaps; the rule still keeps one filament per nozzle.
+    for (int filaments = 2; filaments <= 4; ++filaments) {
+        auto ctx = rack_context(filaments, 3, 0.f);
+        FilamentGroup fg(ctx);
+        auto map = fg.calc_filament_group();
+        std::set<int> nozzles(map.begin(), map.begin() + filaments);
+        CHECK((int)nozzles.size() == filaments);
+    }
+}
+
+TEST_CASE("Hotend rack shares nozzles only when there are more filaments than nozzles", "[filament_group]") {
+    auto ctx = rack_context(5, 3, 100.f);
+    FilamentGroup fg(ctx);
+    auto map = fg.calc_filament_group();
+    std::set<int> nozzles(map.begin(), map.begin() + 5);
+    CHECK(nozzles.size() < 5);
+    for (int nozzle : nozzles)
+        CHECK((nozzle >= 0 && nozzle < 4));
+}
+
 TEST_CASE("Filament-saving grouping puts a lone filament on the extruder that has it loaded", "[filament_group]") {
     auto ctx = two_extruder_context({filament("#F95D73", "PETG")}, std::vector<std::vector<unsigned int>>(10, {0}), 0.f);
     ctx.machine_info.machine_filament_info[0] = {loaded("#FF6A13", "ABS", 0), loaded("#F98C36", "PLA", 0), loaded("#BCBCBC", "PETG", 0)};

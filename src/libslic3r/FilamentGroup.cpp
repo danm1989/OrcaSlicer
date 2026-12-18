@@ -266,6 +266,43 @@ namespace Slic3r
         return evaluate_score(flush, change_time + print_time, true);
     }
 
+    // Orca: whether some extruder has a hotend rack (more than one nozzle), as on the H2C with a Vortek rack.
+    static bool extruder_has_several_nozzles(const FilamentGroupContext& ctx)
+    {
+        for (const auto& [extruder_id, nozzles] : ctx.nozzle_info.extruder_nozzle_list)
+            if (nozzles.size() > 1)
+                return true;
+        return false;
+    }
+
+    // Orca: whether every filament can have a nozzle to itself, given the nozzles each one may use
+    // (diameter, flow type and extruder limits already applied). Bipartite matching by augmenting paths.
+    static bool has_one_per_nozzle_assignment(const std::vector<std::vector<int>>& candidates, int k)
+    {
+        const int n = (int)candidates.size();
+        if (n > k)
+            return false;
+        std::vector<int> nozzle_owner(k, -1);
+        std::function<bool(int, std::vector<char>&)> try_place = [&](int fidx, std::vector<char>& visited) {
+            for (int g : candidates[fidx]) {
+                if (g < 0 || g >= k || visited[g])
+                    continue;
+                visited[g] = 1;
+                if (nozzle_owner[g] < 0 || try_place(nozzle_owner[g], visited)) {
+                    nozzle_owner[g] = fidx;
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (int fidx = 0; fidx < n; ++fidx) {
+            std::vector<char> visited(k, 0);
+            if (!try_place(fidx, visited))
+                return false;
+        }
+        return true;
+    }
+
     // Search domain for enumeration: the set of nozzles each filament can be placed on. Diameter, flow type, owning extruder and geometric unprintable limits
     // have already been merged into unplaceable_limits by rebuild_nozzle_unprintables; here they are inverted into positive candidate sets.
     // If a filament cannot be placed on any nozzle, fall back to all nozzles, keeping the existing behaviour of "when the hard constraints have no solution, pick the best by soft constraints".
@@ -342,7 +379,8 @@ namespace Slic3r
         const std::vector<std::vector<int>>& candidates,
         const std::vector<uint64_t>& nozzle_hashes,
         long long assignment_num,
-        long long max_group_num)
+        long long max_group_num,
+        bool one_per_nozzle = false)
     {
         const int n = (int)candidates.size();
         const int k = (int)nozzle_hashes.size();
@@ -371,6 +409,12 @@ namespace Slic3r
                 if (++choice_idx[i] < (int)candidates[i].size()) break;
                 choice_idx[i] = 0;
             }
+
+            // Orca: with one filament per nozzle, skip any plan that puts two filaments on the same nozzle.
+            if (one_per_nozzle &&
+                std::any_of(filament_mask_of_nozzle.begin(), filament_mask_of_nozzle.end(),
+                            [](uint64_t mask) { return (mask & (mask - 1)) != 0; }))
+                continue;
 
             group_hashs.clear();
             for (int nozzle_idx = 0; nozzle_idx < k; ++nozzle_idx) {
@@ -455,9 +499,10 @@ namespace Slic3r
                 if (g < (int)nozzle_caps.size() && groups_count[g] > nozzle_caps[g])
                     size_ok = false;
             }
-            // Orca: without per-nozzle capacities, enforce the per-extruder group size (AMS slot limit) the way
-            // the previous solver did, summing each extruder's nozzles.
-            if (nozzle_caps.empty() && !ctx.machine_info.max_group_size.empty()) {
+            // Orca: enforce the per-extruder group size (AMS slot limit) the way the previous solver did, summing
+            // each extruder's nozzles. Orca only sets per-nozzle capacities for the one-filament-per-nozzle rule,
+            // which must not lift the extruder's limit.
+            if (!ctx.machine_info.max_group_size.empty()) {
                 std::map<int, int> extruder_count;
                 for (int g = 0; g < k; g++)
                     if (g < (int)ctx.nozzle_info.nozzle_list.size())
@@ -1175,10 +1220,22 @@ namespace Slic3r
         const auto candidates = build_enum_candidates(k, used_filaments, unplaceable_limits);
         const auto assignment_num = count_enum_assignments(candidates);
 
+        // Orca: on a hotend rack, give every filament a nozzle of its own whenever there are enough usable
+        // nozzles, so no nozzle is flushed between colours. Nozzles are shared, and flushed, only when there
+        // are more filaments than nozzles (or the diameter/flow limits leave no one-to-one plan).
+        // Capacities the caller already set (the H3C's lanes and virtual hotends) take precedence.
+        const bool one_per_nozzle = available_group.ctx.nozzle_info.per_nozzle_capacity.empty() &&
+                                    extruder_has_several_nozzles(available_group.ctx) &&
+                                    has_one_per_nozzle_assignment(candidates, k);
+        if (one_per_nozzle) {
+            available_group.ctx.nozzle_info.per_nozzle_capacity.assign(k, 1);
+            BOOST_LOG_TRIVIAL(info) << "filament_num=" << n << " nozzle_num=" << k << " one filament per nozzle";
+        }
+
         std::optional<std::vector<std::vector<int>>> enum_groups;
         if (n <= ENUM_MAX_FILAMENT_NUM && assignment_num)
-            enum_groups = collect_dedup_enum_groups(candidates, build_nozzle_dedup_hashes(available_ctx),
-                                                    *assignment_num, ENUM_THRESHOLD);
+            enum_groups = collect_dedup_enum_groups(candidates, build_nozzle_dedup_hashes(available_group.ctx),
+                                                    *assignment_num, ENUM_THRESHOLD, one_per_nozzle);
 
         if (enum_groups)
             result = available_group.calc_group_by_enum(k, used_filaments, *enum_groups, cost);

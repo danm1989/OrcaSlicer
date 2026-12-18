@@ -1551,6 +1551,31 @@ static std::vector<FlushMatrix> prepare_flush_matrices(const PrintConfig& print_
     return nozzle_flush_mtx;
 }
 
+// Orca: the nozzles filament grouping works with. Nozzles of another diameter are kept but marked not installed
+// unless multi nozzle diameter mode is on.
+static std::vector<MultiNozzleUtils::NozzleInfo> build_grouping_nozzle_list(const Print& print)
+{
+    std::vector<MultiNozzleUtils::NozzleInfo> nozzle_list = MultiNozzleUtils::build_nozzle_list(*print.topology());
+
+    // Multi nozzle diameter mode keeps every nozzle and restricts each filament to its chosen
+    // diameter in the solver. With the mode off only nozzles of the printer's diameter are usable.
+    if (!multi_nozzle_diameter_mode_enabled(print.full_print_config())) {
+        const std::vector<double>& extruder_diameters = print.config().nozzle_diameter.values;
+        for (MultiNozzleUtils::NozzleInfo& nozzle : nozzle_list) {
+            const int ext = nozzle.extruder_id >= 0 && nozzle.extruder_id < (int)extruder_diameters.size() ? nozzle.extruder_id : 0;
+            if (!extruder_diameters.empty() && nozzle.diameter != format_diameter_to_str(extruder_diameters[ext]))
+                nozzle.installed = false;
+        }
+    }
+    return nozzle_list;
+}
+
+int count_grouping_nozzles(const Print& print)
+{
+    const auto nozzles = build_grouping_nozzle_list(print);
+    return int(std::count_if(nozzles.begin(), nozzles.end(), [](const MultiNozzleUtils::NozzleInfo& nozzle) { return nozzle.installed; }));
+}
+
 static std::vector<FilamentUsageType> get_filament_usage_types(const Print& print)
 {
     // Grouping sees the physical filaments of a mixed slot, never the slot.
@@ -1681,21 +1706,8 @@ static FilamentGroupContext build_filament_group_context(
     else
         context.group_info.filament_volume_map = std::vector<int>(filament_nums, (int)(NozzleVolumeType::nvtHybrid));
 
-    context.nozzle_info.nozzle_list = MultiNozzleUtils::build_nozzle_list(topology);
-
-    // Multi nozzle diameter mode keeps every nozzle and restricts each filament to its chosen
-    // diameter in the solver. With the mode off only nozzles of the printer's diameter are usable.
+    context.nozzle_info.nozzle_list = build_grouping_nozzle_list(*print);
     const bool multi_diameter_mode = multi_nozzle_diameter_mode_enabled(print->full_print_config());
-    {
-        const std::vector<double>& extruder_diameters = print_config.nozzle_diameter.values;
-        for (MultiNozzleUtils::NozzleInfo& nozzle : context.nozzle_info.nozzle_list) {
-            if (multi_diameter_mode)
-                continue;
-            const int ext = nozzle.extruder_id >= 0 && nozzle.extruder_id < (int)extruder_diameters.size() ? nozzle.extruder_id : 0;
-            if (!extruder_diameters.empty() && nozzle.diameter != format_diameter_to_str(extruder_diameters[ext]))
-                nozzle.installed = false;
-        }
-    }
     // Compared with NozzleInfo::diameter in the solver, so in its format ("0.60" from the filament list becomes "0.6").
     if (multi_diameter_mode)
         context.model_info.selected_nozzle_diameters = MultiNozzleUtils::nozzle_diameter_keys_for_filaments(print_config.filament_diameter_map.values);
