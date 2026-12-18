@@ -5452,10 +5452,16 @@ bool Print::is_dynamic_group_reorder() const
     // Dynamic regrouping and mixed-color slots are incompatible: a mixed slot is resolved to
     // different physical components per layer, so a group assignment made up-front would be wrong.
     const auto &is_mixed = m_config.filament_is_mixed.values;
-    for (unsigned int filament_id : extruders()) {
+    const std::vector<unsigned int> used_filaments = extruders();
+    for (unsigned int filament_id : used_filaments) {
         if (filament_id < is_mixed.size() && is_mixed[filament_id])
             return false;
     }
+
+    // Orca: on a hotend rack with a nozzle for every filament, keep one fixed nozzle per filament for the
+    // whole print instead of regrouping per layer range, so no nozzle is ever flushed between colours.
+    if (topology()->has_nozzle_rack() && int(used_filaments.size()) <= count_grouping_nozzles(*topology(), m_config))
+        return false;
     return true;
 }
 

@@ -1586,6 +1586,14 @@ static std::vector<MultiNozzleUtils::NozzleGroupInfo> build_nozzle_groups(const 
     return nozzle_groups;
 }
 
+int count_grouping_nozzles(const MachineTopology& topology, const PrintConfig& print_config)
+{
+    int count = 0;
+    for (const auto& group : build_nozzle_groups(topology, print_config))
+        count += std::max(0, group.nozzle_count);
+    return count;
+}
+
 static std::vector<FilamentUsageType> get_filament_usage_types(const Print& print)
 {
     // Grouping sees the physical filaments of a mixed slot, never the slot.

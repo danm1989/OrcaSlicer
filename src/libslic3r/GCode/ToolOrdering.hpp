@@ -446,6 +446,11 @@ private:
 // still orders the filaments it does name. Exposed for unit testing.
 std::vector<unsigned int> parse_cyclic_order(const std::string& str, unsigned int number_of_extruders);
 
+struct MachineTopology;
+// Orca: the number of nozzles filament grouping can place filaments on (every extruder's nozzles of the
+// print's diameter, rack slots included).
+int count_grouping_nozzles(const MachineTopology& topology, const PrintConfig& print_config);
+
 } // namespace SLic3r
 
 #endif /* slic3r_ToolOrdering_hpp_ */
