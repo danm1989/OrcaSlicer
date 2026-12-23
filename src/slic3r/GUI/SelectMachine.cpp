@@ -2011,6 +2011,136 @@ bool SelectMachineDialog::check_sdcard_for_timelpase(MachineObject* obj)
     return false;
 }
 
+// Ported from BambuStudio. Only units that report an accurate (per-gram) remain estimate are trusted.
+bool SelectMachineDialog::IsRelevantAmsSupportAccurateRemain(MachineObject* obj_) const
+{
+    if (!obj_ || !obj_->GetFilaSystem()) return false;
+
+    auto fila_sys = obj_->GetFilaSystem();
+    std::set<std::string> relevant_ams_ids;
+    for (const auto& fila : m_ams_mapping_result) {
+        if (fila.ams_id.empty() || fila.slot_id.empty())
+            continue;
+        if (fila_sys->GetAmsById(fila.ams_id))
+            relevant_ams_ids.insert(fila.ams_id);
+    }
+
+    if (relevant_ams_ids.empty()) return false;
+    for (const auto& ams_id : relevant_ams_ids) {
+        DevAms* ams = fila_sys->GetAmsById(ams_id);
+        if (!ams || ams->GetRemainEstimateVersion() != DevAms::RemainEstimateVersion::Accurate)
+            return false;
+    }
+    return true;
+}
+
+// Ported from BambuStudio: compare the grams each mapped AMS slot will feed (from the sliced volumes and the
+// filament density) with what the AMS reports left on the spool, mark the short slots' cards and name them in a
+// non-blocking warning. BambuStudio also pools the slots of an auto refill group; Orca doesn't read the printer's
+// refill groups, so each slot is checked on its own.
+bool SelectMachineDialog::CheckWarningFilamentRemain(MachineObject* obj_)
+{
+    if (!obj_ || !obj_->GetFilaSystem()) return true;
+    if (!obj_->GetFilaSystem()->IsDetectRemainEnabled() || m_print_type != FROM_NORMAL) return true;
+    if (!IsRelevantAmsSupportAccurateRemain(obj_)) return true;
+
+    auto  full_config        = wxGetApp().preset_bundle->full_config();
+    auto* filament_densities = full_config.option<ConfigOptionFloats>("filament_density");
+    if (!filament_densities) return true;
+
+    using SlotKey = std::pair<std::string, std::string>; // ams_id, slot_id
+    std::map<SlotKey, double>           fila_remain_map;
+    std::map<SlotKey, double>           fila_used_map;
+    std::map<SlotKey, std::vector<int>> fila_ids_in_slot; // all filament ids mapped to the same slot
+
+    // Remaining weight of every AMS slot that reports one.
+    for (const auto& [ams_id, ams] : obj_->GetFilaSystem()->GetAmsList()) {
+        if (!ams) continue;
+        for (const auto& [slot_id, tray] : ams->GetTrays()) {
+            if (!tray) continue;
+            if (auto weight = tray->get_filament_remain_weight())
+                fila_remain_map[{ams_id, slot_id}] = weight.value();
+        }
+    }
+
+    // Weight used per mapped slot, from the G-code volumes and filament density.
+    GCodeProcessorResult* gcode_result = m_plater->background_process().get_current_gcode_result();
+    if (!gcode_result) return true;
+    const auto& densities   = filament_densities->values;
+    const auto& volumes_map = gcode_result->print_statistics.total_volumes_per_extruder;
+    for (const FilamentInfo& fila : m_ams_mapping_result) {
+        if (fila.id < 0 || fila.ams_id.empty() || fila.slot_id.empty()) continue;
+        auto volume = volumes_map.find(size_t(fila.id));
+        if (volume == volumes_map.end()) continue; // not printed
+        if (size_t(fila.id) >= densities.size()) {
+            BOOST_LOG_TRIVIAL(error) << "the list of filament densities can't find " << fila.id;
+            return true;
+        }
+        const SlotKey key{fila.ams_id, fila.slot_id};
+        fila_used_map[key] += densities[fila.id] * (volume->second / 1000); // mm^3 -> cm^3
+        fila_ids_in_slot[key].push_back(fila.id);
+    }
+
+    const double tolerance = DevAmsTray::get_fila_remain_tolerance();
+    std::vector<int>         filaments_not_enough;
+    std::vector<DevAmsSlotId> short_slots;
+    for (const auto& [key, fila_used] : fila_used_map) {
+        auto remain = fila_remain_map.find(key);
+        if (remain == fila_remain_map.end()) continue;
+        if (remain->second >= fila_used * (1 - tolerance)) continue;
+
+        try {
+            short_slots.emplace_back(DevAmsSlotId{std::stoi(key.first), std::stoi(key.second)});
+        } catch (...) {
+            BOOST_LOG_TRIVIAL(warning) << "invalid ams id: " << key.first << " or slot id: " << key.second;
+            return true;
+        }
+        const auto& ids = fila_ids_in_slot[key];
+        filaments_not_enough.insert(filaments_not_enough.end(), ids.begin(), ids.end());
+        BOOST_LOG_TRIVIAL(warning) << "The filament is not enough in ams: " << key.first << " slot: " << key.second
+                                   << ", used: " << fila_used << ", available: " << remain->second;
+    }
+
+    // Orange border on the cards of the short filaments.
+    for (auto iter : m_materialList) {
+        Material*     item = iter.second;
+        MaterialItem* m    = item ? item->item : nullptr;
+        if (!m) continue;
+        if (std::find(filaments_not_enough.begin(), filaments_not_enough.end(), item->id) != filaments_not_enough.end())
+            m->on_warning();
+        else if (m->is_selected())
+            m->on_selected();
+        else
+            m->on_normal();
+    }
+
+    if (filaments_not_enough.empty())
+        return true;
+
+    // Name the short slots as the Device tab does ("A4", "HT-A").
+    std::vector<int> tray_ids;
+    for (const DevAmsSlotId& slot : short_slots) {
+        const int tray_id = obj_->GetFilaSystem()->GetTrayIdByAmsSlotId(slot.first, slot.second);
+        if (tray_id >= 0)
+            tray_ids.push_back(tray_id);
+    }
+    std::sort(tray_ids.begin(), tray_ids.end());
+    tray_ids.erase(std::unique(tray_ids.begin(), tray_ids.end()), tray_ids.end());
+
+    wxString slot_names;
+    for (int tray_id : tray_ids) {
+        if (!slot_names.empty())
+            slot_names += ", ";
+        slot_names += wxGetApp().transition_tridid(tray_id);
+    }
+
+    wxString warning_msg = slot_names.empty() ?
+        _L("The filament in the AMS may be insufficient for this print. Please refill or replace it.") :
+        wxString::Format(_L("The filament in %s may be insufficient for this print. Please refill or replace it."), slot_names);
+    show_status(PrintDialogStatus::PrintStatusFilamentWarningRemainNotEnough, {warning_msg});
+    return false;
+}
+
 bool SelectMachineDialog::CheckWarningFilamentCrossExtruder(MachineObject* obj_)
 {
     if (!obj_ || m_print_type != PrintFromType::FROM_NORMAL) return true;
@@ -2699,6 +2829,9 @@ void SelectMachineDialog::show_status(PrintDialogStatus status, std::vector<wxSt
                status == PrintStatusTpuSlipOnToolChangeWarning ||
                status == PrintStatusFilamentWarningHotendLowTempResidue) {
         // Advisory only: the print still runs, it just needs a manual swap.
+        Enable_Refresh_Button(true);
+        Enable_Send_Button(true);
+    } else if (status == PrintStatusFilamentWarningRemainNotEnough) { // advisory: a spool may run out, Send stays enabled
         Enable_Refresh_Button(true);
         Enable_Send_Button(true);
     } else if (status == PrintStatusSmartNozzleBlobNeedAuto) { // advisory — Send stays enabled
@@ -5497,6 +5630,8 @@ void SelectMachineDialog::update_show_status(MachineObject* obj_)
           //  return;
         }
     }
+    CheckWarningFilamentRemain(obj_);
+
     if (!CheckWarningFilamentCrossExtruder(obj_)) {
         wxString warning_msg = _L("Some filaments may switch between extruders during printing. Manual K-value calibration cannot be applied throughout the entire print, which "
                                   "may affect print quality. Enabling Flow Dynamics Calibration is recommended.");

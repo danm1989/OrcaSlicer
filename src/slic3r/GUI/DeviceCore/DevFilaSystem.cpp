@@ -87,6 +87,7 @@ void DevAmsTray::reset()
     hold_count          = 0;
     remain              = 0;
     is_remain_measured  = false;
+    remain_g            = -1;
 }
 
 
@@ -96,6 +97,27 @@ bool DevAmsTray::is_tray_info_ready() const
     if (m_fila_type.empty()) return false;
     //if (setting_id.empty()) return false;
     return true;
+}
+
+std::optional<int> DevAmsTray::get_filament_remain_weight() const
+{
+    // Prefer the accurate per-gram value reported by firmware; -1 means not edited/not provided.
+    if (remain_g >= 0)
+        return remain_g > 0 ? std::optional<int>(remain_g) : std::nullopt;
+
+    if (weight.empty())
+        return std::nullopt;
+
+    std::optional<int> weight_int;
+    try {
+        weight_int = std::stoi(weight) * remain / 100;
+    } catch (...) {
+        BOOST_LOG_TRIVIAL(error) << "invalid filament weight " << weight;
+        return std::nullopt;
+    }
+    if (weight_int.has_value() && weight_int.value() > 0)
+        return weight_int;
+    return std::nullopt;
 }
 
 bool DevAmsTray::is_remain_known() const
@@ -558,10 +580,12 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                     std::set<int> binded_extruder_set;
                     std::optional<DevFilaSwitch::SwitchPos> binded_switcher_pos;
                     bool rack_connected = false; // see DevAms::IsRackConnected()
+                    auto remain_estimate_version = DevAms::RemainEstimateVersion::Legacy;
                     if (it->contains("info")) {
                         const std::string& info = (*it)["info"].get<std::string>();
                         type_id = DevUtil::get_flag_bits(info, 0, 4);
                         extuder_id = DevUtil::get_flag_bits(info, 8, 4);
+                        remain_estimate_version = static_cast<DevAms::RemainEstimateVersion>(DevUtil::get_flag_bits(info, 30, 2));
                         if (extuder_id == 0xE && obj->GetFilaSwitch()->IsInstalled()) {
                             int bind_switch_in = DevUtil::get_flag_bits(info, 24, 4);
                             if (bind_switch_in == 0 || bind_switch_in == 1) {
@@ -649,6 +673,7 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                     curr_ams->m_binded_extruder_set = binded_extruder_set;
                     curr_ams->m_binded_switcher_pos = binded_switcher_pos;
                     curr_ams->m_rack_connected = rack_connected;
+                    curr_ams->m_remain_estimate_version = remain_estimate_version;
 
 
                     /*set ams exist flag*/
@@ -939,6 +964,8 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                                 curr_tray->remain = -1;
                             }
                             curr_tray->is_remain_measured = tray_it->value("remain_measured", false);
+                            curr_tray->remain_g = (tray_it->contains("remain_g") && (*tray_it)["remain_g"].is_number()) ?
+                                                      (*tray_it)["remain_g"].get<int>() : -1;
                             // The tray objects are reused across status updates. Reset this
                             // state when a previously empty slot receives a filament again.
                             curr_tray->is_slot_placeholder = tray_it->contains("tray_slot_placeholder");

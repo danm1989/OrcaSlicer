@@ -86,6 +86,7 @@ public:
     int             hold_count = 0;
     int             remain = 0;         // filament remain: 0 ~ 100
     bool            is_remain_measured = false; // Orca: the agent vouches for `remain` whatever the spool's tag
+    int             remain_g = -1;      // accurate remaining weight in grams; -1 means not edited / not provided by firmware
 
 public:
     // operators
@@ -106,6 +107,10 @@ public:
     // Whether `remain` is a real reading. A Bambu printer only estimates it for a spool whose RFID
     // tag gives the spool's weight; any other spool needs an agent that declares its level measured.
     bool is_remain_known() const;
+    // Remaining filament in grams: the firmware's accurate figure when it reports one, otherwise the spool
+    // weight times the remain percentage. Empty when neither is available. Ported from BambuStudio.
+    std::optional<int> get_filament_remain_weight() const;
+    static double get_fila_remain_tolerance() { return 0.05; } // +- 5%
 
     wxColour    get_color()  const { return decode_color(color); };
 
@@ -236,6 +241,14 @@ public:
     // filament switch installed
     bool  IsRackConnected() const { return m_rack_connected; }
 
+    // How the unit estimates the filament left on each spool. Ported from BambuStudio.
+    enum class RemainEstimateVersion : int
+    {
+        Legacy   = 0, // coarse estimate
+        Accurate = 1, // precise per-gram estimate
+    };
+    RemainEstimateVersion GetRemainEstimateVersion() const { return m_remain_estimate_version; }
+
     // slots
     int   GetSlotCount() const;
     // bit index of a slot in tray_exist/reading/read_done bits (Bambu Studio DevAms::GetTrayId), -1 if unknown
@@ -325,6 +338,7 @@ private:
     std::optional<DevFilaSwitch::SwitchPos> m_binded_switcher_pos;
     bool          m_exist = false;
     bool          m_rack_connected = false; // see IsRackConnected()
+    RemainEstimateVersion m_remain_estimate_version = RemainEstimateVersion::Legacy;
 
     // slots and trays
     std::map<std::string, DevAmsTray*> m_trays;//id -> DevAmsTray*
