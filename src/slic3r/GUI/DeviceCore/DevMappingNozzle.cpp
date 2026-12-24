@@ -232,6 +232,9 @@ int DevNozzleMappingCtrl::CtrlGetAutoNozzleMappingV1(Slic3r::GUI::Plater* plater
             nozzle_info["vol"] = "Standard";
         } else if(used_logic_nozzle.volume_type == NozzleVolumeType::nvtTPUHighFlow){
             nozzle_info["vol"] = "TPU Flow";
+        } else if(used_logic_nozzle.volume_type == NozzleVolumeType::nvtE3DHighFlow){
+            // "E3D High Flow", as BambuStudio sends it
+            nozzle_info["vol"] = DevNozzle::ToNozzleFlowString(DevNozzle::ToNozzleFlowType(used_logic_nozzle.volume_type));
         } else {
             assert(0);
             continue;
